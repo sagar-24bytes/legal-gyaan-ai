@@ -24,6 +24,7 @@ try:
         load_image_file,
         SUPPORTED_IMAGE_EXTENSIONS,
     )
+    from .url_loader import load_url
 except ImportError:
     from text_loader import (
         load_txt_file,
@@ -43,12 +44,14 @@ except ImportError:
         load_image_file,
         SUPPORTED_IMAGE_EXTENSIONS,
     )
+    from url_loader import load_url
 
 __all__ = [
     "load_txt_file",
     "load_pasted_text",
     "load_pdf_file",
     "load_image_file",
+    "load_url",
     "SUPPORTED_IMAGE_EXTENSIONS",
     "normalize_text",
     "decode_text_bytes",
