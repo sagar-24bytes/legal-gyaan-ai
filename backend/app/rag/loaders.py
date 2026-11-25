@@ -1,5 +1,5 @@
 """
-Document Loaders Facade (Task S-02)
+Document Loaders Facade (Tasks S-02 and S-03)
 
 Provides access to document loading functions for the RAG pipeline.
 Owned by: Sagar (Ingestion and Retrieval).
@@ -13,6 +13,13 @@ try:
         decode_text_bytes,
         MAX_PASTE_CHARS,
     )
+    from .pdf_loader import (
+        load_pdf_file,
+        MAX_PDF_PAGES,
+        MAX_OCR_PAGES,
+        OCR_THRESHOLD_CHARS,
+        OCR_DPI,
+    )
 except ImportError:
     from text_loader import (
         load_txt_file,
@@ -21,11 +28,23 @@ except ImportError:
         decode_text_bytes,
         MAX_PASTE_CHARS,
     )
+    from pdf_loader import (
+        load_pdf_file,
+        MAX_PDF_PAGES,
+        MAX_OCR_PAGES,
+        OCR_THRESHOLD_CHARS,
+        OCR_DPI,
+    )
 
 __all__ = [
     "load_txt_file",
     "load_pasted_text",
+    "load_pdf_file",
     "normalize_text",
     "decode_text_bytes",
     "MAX_PASTE_CHARS",
+    "MAX_PDF_PAGES",
+    "MAX_OCR_PAGES",
+    "OCR_THRESHOLD_CHARS",
+    "OCR_DPI",
 ]
