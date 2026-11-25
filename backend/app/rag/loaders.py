@@ -20,6 +20,10 @@ try:
         OCR_THRESHOLD_CHARS,
         OCR_DPI,
     )
+    from .image_loader import (
+        load_image_file,
+        SUPPORTED_IMAGE_EXTENSIONS,
+    )
 except ImportError:
     from text_loader import (
         load_txt_file,
@@ -35,11 +39,17 @@ except ImportError:
         OCR_THRESHOLD_CHARS,
         OCR_DPI,
     )
+    from image_loader import (
+        load_image_file,
+        SUPPORTED_IMAGE_EXTENSIONS,
+    )
 
 __all__ = [
     "load_txt_file",
     "load_pasted_text",
     "load_pdf_file",
+    "load_image_file",
+    "SUPPORTED_IMAGE_EXTENSIONS",
     "normalize_text",
     "decode_text_bytes",
     "MAX_PASTE_CHARS",
