@@ -125,14 +125,15 @@ def test_duplicate_detection_via_db_hook_and_chroma_fallback():
         assert dup_chroma.is_duplicate is True
         assert dup_chroma.duplicate_of == first.document_id
         assert dup_chroma.document_id == first.document_id
-        assert dup_chroma.num_chunks == 0
+        assert dup_chroma.num_chunks == first.num_chunks
+        assert dup_chroma.num_chunks >= 1
 
         # Verify no extra vectors were added
         store = get_vector_store(tmp_dir)
         assert len(store.get()["ids"]) == 1
 
         # 3. Duplicate via explicit DB lookup hook (simulating Ojasvi's SQLite DB)
-        registry = {first.content_hash: "doc_existing_from_sqlite_db_0001"}
+        registry = {first.content_hash: first.document_id}
         dup_db = ingest_documents(
             [doc],
             source_type="txt",
@@ -141,8 +142,22 @@ def test_duplicate_detection_via_db_hook_and_chroma_fallback():
             persist_directory=tmp_dir,
         )
         assert dup_db.is_duplicate is True
-        assert dup_db.document_id == "doc_existing_from_sqlite_db_0001"
-        assert dup_db.duplicate_of == "doc_existing_from_sqlite_db_0001"
+        assert dup_db.document_id == first.document_id
+        assert dup_db.duplicate_of == first.document_id
+        assert dup_db.num_chunks == 1
+
+        # 4. Zero-chunk duplicate edge case: DB hook returns an ID with 0 chunks in ChromaDB
+        from app.errors import AppError
+
+        with pytest.raises(AppError) as exc_info:
+            ingest_documents(
+                [doc],
+                source_type="txt",
+                source_name="lease_orphan.txt",
+                find_duplicate_fn=lambda _h: "doc_000000000000000000000000deadbeef",
+                persist_directory=tmp_dir,
+            )
+        assert exc_info.value.code == "INTERNAL_ERROR"
 
 
 # --- D. Ingestion Pipeline ---

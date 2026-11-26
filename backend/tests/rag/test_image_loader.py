@@ -106,14 +106,14 @@ def test_tiff_image_loading():
 
 
 def test_unsupported_extension_rejected():
-    """Test 4: Unsupported image formats (e.g. .bmp) are rejected."""
+    """Test 4: Unsupported image formats (e.g. .bmp) are rejected with UNSUPPORTED_TYPE."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         bad_path = Path(tmp_dir) / "diagram.bmp"
         _create_test_image(bad_path)
 
         with pytest.raises(Exception) as exc_info:
             load_image_file(bad_path)
-        assert "EXTRACTION_FAILED" in str(exc_info.value)
+        assert exc_info.value.code == "UNSUPPORTED_TYPE"
 
 
 def test_corrupt_image_rejected():
@@ -124,12 +124,12 @@ def test_corrupt_image_rejected():
 
         with pytest.raises(Exception) as exc_info:
             load_image_file(corrupt_path)
-        assert "EXTRACTION_FAILED" in str(exc_info.value)
+        assert exc_info.value.code == "EXTRACTION_FAILED"
         assert str(tmp_dir) not in str(exc_info.value)  # No internal path leaked
 
 
 def test_empty_or_text_free_image_rejected():
-    """Test 6: Image yielding no readable OCR text raises EMPTY_CONTENT."""
+    """Test 6: Image yielding no readable OCR text raises OCR_NO_TEXT."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         blank_path = Path(tmp_dir) / "blank.png"
         _create_test_image(blank_path, "")
@@ -140,7 +140,7 @@ def test_empty_or_text_free_image_rejected():
         ):
             with pytest.raises(Exception) as exc_info:
                 load_image_file(blank_path)
-        assert "EMPTY_CONTENT" in str(exc_info.value)
+        assert exc_info.value.code == "OCR_NO_TEXT"
 
 
 def test_missing_tesseract_raises_ocr_engine_missing():

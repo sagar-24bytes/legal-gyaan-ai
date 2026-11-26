@@ -139,7 +139,7 @@ def _validate_url_syntax(url: str) -> tuple[str, str, str, int, str]:
         host_for_netloc = canonical_hostname
 
     if canonical_hostname in _BLOCKED_HOSTNAMES or canonical_hostname.endswith(_BLOCKED_HOST_SUFFIXES):
-        _raise_app_error("URL_UNSAFE", "Access to localhost or internal hostnames is not allowed.")
+        _raise_app_error("URL_BLOCKED", "Access to localhost or internal hostnames is not allowed.")
 
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
@@ -163,7 +163,7 @@ def _resolve_and_validate_host(hostname: str, port: int) -> list[str]:
         ipaddress.ip_address(hostname)
         if not _is_public_ip(hostname):
             logger.warning("Blocked non-public IP literal: %s", hostname)
-            _raise_app_error("URL_UNSAFE", "Access to non-public IP addresses is not allowed.")
+            _raise_app_error("URL_BLOCKED", "Access to non-public IP addresses is not allowed.")
         return [hostname]
     except ValueError:
         pass
@@ -181,7 +181,7 @@ def _resolve_and_validate_host(hostname: str, port: int) -> list[str]:
         ip_clean = ip_str.split("%", 1)[0]
         if not _is_public_ip(ip_clean):
             logger.warning("Blocked unsafe resolved IP '%s' for host '%s'", ip_clean, hostname)
-            _raise_app_error("URL_UNSAFE", "Access to non-public or restricted network addresses is not allowed.")
+            _raise_app_error("URL_BLOCKED", "Access to non-public or restricted network addresses is not allowed.")
         if ip_clean not in resolved_ips:
             resolved_ips.append(ip_clean)
 
@@ -224,7 +224,7 @@ def _fetch_html_ssrf_safe(url: str) -> tuple[str, str]:
             if initial_scheme is None:
                 initial_scheme = scheme
             elif initial_scheme == "https" and scheme == "http":
-                _raise_app_error("URL_UNSAFE", "HTTPS to HTTP redirect downgrade is not allowed.")
+                _raise_app_error("URL_BLOCKED", "HTTPS to HTTP redirect downgrade is not allowed.")
 
             validated_ips = _resolve_and_validate_host(hostname, port)
             pinned_ip = validated_ips[0]
@@ -252,7 +252,7 @@ def _fetch_html_ssrf_safe(url: str) -> tuple[str, str]:
                         next_url = urljoin(normalized_url, location)
                         if initial_scheme == "https" and urlsplit(next_url).scheme.lower() == "http":
                             _raise_app_error(
-                                "URL_UNSAFE",
+                                "URL_BLOCKED",
                                 "HTTPS to HTTP redirect downgrade is not allowed.",
                             )
                         current_url = next_url
@@ -268,7 +268,7 @@ def _fetch_html_ssrf_safe(url: str) -> tuple[str, str]:
                     content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
                     if content_type not in ALLOWED_CONTENT_TYPES:
                         _raise_app_error(
-                            "EXTRACTION_FAILED",
+                            "URL_NOT_HTML",
                             "Target URL did not return an HTML webpage.",
                         )
 
@@ -277,7 +277,7 @@ def _fetch_html_ssrf_safe(url: str) -> tuple[str, str]:
                         try:
                             if int(content_length) > max_bytes:
                                 _raise_app_error(
-                                    "FILE_TOO_LARGE",
+                                    "URL_TOO_LARGE",
                                     f"Webpage exceeds maximum size limit of {max_bytes} bytes.",
                                 )
                         except ValueError:
@@ -288,7 +288,7 @@ def _fetch_html_ssrf_safe(url: str) -> tuple[str, str]:
                         chunks.extend(chunk)
                         if len(chunks) > max_bytes:
                             _raise_app_error(
-                                "FILE_TOO_LARGE",
+                                "URL_TOO_LARGE",
                                 f"Webpage exceeds maximum size limit of {max_bytes} bytes.",
                             )
 
@@ -344,7 +344,7 @@ def _extract_html_content(html_text: str) -> tuple[str, str | None]:
     max_chars = _get_int_config("MAX_PASTE_CHARS", DEFAULT_MAX_EXTRACTED_CHARS)
     if len(extracted) > max_chars:
         _raise_app_error(
-            "FILE_TOO_LARGE",
+            "URL_TOO_LARGE",
             f"Extracted webpage text exceeds maximum limit of {max_chars} characters.",
         )
 

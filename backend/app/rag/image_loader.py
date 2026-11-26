@@ -64,7 +64,7 @@ def _validate_image_file(path: Path) -> None:
     ext = path.suffix.lower()
     if ext not in SUPPORTED_IMAGE_EXTENSIONS:
         _raise_app_error(
-            "EXTRACTION_FAILED",
+            "UNSUPPORTED_TYPE",
             f"Unsupported image format '{ext or 'unknown'}'. Supported formats: PNG, JPG, JPEG, TIFF.",
         )
 
@@ -139,7 +139,7 @@ def load_image_file(file_path: str | Path) -> tuple[list[Document], list[str]]:
     # Reject text-free / whitespace-only OCR output
     if not raw_text or not re.sub(r"\s+", "", raw_text):
         _raise_app_error(
-            "EMPTY_CONTENT",
+            "OCR_NO_TEXT",
             f"No readable text could be extracted from image '{path.name}'.",
         )
 

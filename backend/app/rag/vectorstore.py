@@ -247,6 +247,22 @@ def document_exists(
     return bool(res and res.get("ids") and len(res["ids"]) > 0)
 
 
+def get_document_chunk_count(
+    document_id: str,
+    persist_directory: str | Path | None = None,
+) -> int:
+    """
+    Returns the number of indexed chunks in ChromaDB for a given document_id.
+    Uses include=[] to fetch only chunk IDs without loading embeddings or text.
+    """
+    if not document_id or not isinstance(document_id, str):
+        return 0
+
+    store = get_vector_store(persist_directory)
+    res = store.get(where={"document_id": document_id}, include=[])
+    return len(res.get("ids") or [])
+
+
 def delete_document_index(
     document_id: str,
     persist_directory: str | Path | None = None,

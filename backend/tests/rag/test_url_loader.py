@@ -153,7 +153,7 @@ def test_localhost_private_ipv4_and_ipv6_loopback_rejected(unsafe_url):
     """Tests 6, 7, 8: Localhost, private IPv4, link-local, and IPv6 loopback are blocked."""
     with pytest.raises(Exception) as exc_info:
         load_url(unsafe_url)
-    assert "URL_UNSAFE" in str(exc_info.value)
+    assert exc_info.value.code == "URL_BLOCKED"
 
 
 def test_dns_resolution_failure():
@@ -161,7 +161,7 @@ def test_dns_resolution_failure():
     with patch("url_loader.socket.getaddrinfo", side_effect=socket.gaierror("NXDOMAIN")):
         with pytest.raises(Exception) as exc_info:
             load_url("https://nonexistent.example.invalid/page")
-    assert "URL_FETCH_FAILED" in str(exc_info.value)
+    assert exc_info.value.code == "URL_FETCH_FAILED"
 
 
 def test_dns_resolving_to_private_or_mixed_ips_rejected():
@@ -170,7 +170,7 @@ def test_dns_resolving_to_private_or_mixed_ips_rejected():
     with patch("url_loader.socket.getaddrinfo", return_value=mixed_addrs):
         with pytest.raises(Exception) as exc_info:
             load_url("https://rebind.example.com/")
-    assert "URL_UNSAFE" in str(exc_info.value)
+    assert exc_info.value.code == "URL_BLOCKED"
 
 
 def test_redirect_to_private_ip_blocked():
@@ -186,7 +186,7 @@ def test_redirect_to_private_ip_blocked():
     ):
         with pytest.raises(Exception) as exc_info:
             load_url("https://example.com/start")
-    assert "URL_UNSAFE" in str(exc_info.value)
+    assert exc_info.value.code == "URL_BLOCKED"
 
 
 def test_excessive_redirects_rejected():
@@ -241,18 +241,18 @@ def test_connection_timeout_and_http_error():
 
 
 def test_non_html_content_type_rejected():
-    """Test 16: Non-HTML content types (e.g. application/pdf) raise EXTRACTION_FAILED."""
+    """Test 16: Non-HTML content types (e.g. application/pdf) raise URL_NOT_HTML."""
     resp = _FakeStreamResponse(headers={"content-type": "application/pdf"}, chunks=[b"%PDF-1.4"])
     with patch("url_loader.socket.getaddrinfo", return_value=_mock_addrinfo(PUBLIC_IP)), patch.object(
         httpx.Client, "stream", return_value=resp
     ):
         with pytest.raises(Exception) as exc_info:
             load_url("https://example.com/doc.pdf")
-    assert "EXTRACTION_FAILED" in str(exc_info.value)
+    assert exc_info.value.code == "URL_NOT_HTML"
 
 
 def test_oversized_response_rejected(monkeypatch):
-    """Test 17: Streaming response exceeding URL_MAX_BYTES raises FILE_TOO_LARGE."""
+    """Test 17: Streaming response exceeding URL_MAX_BYTES raises URL_TOO_LARGE."""
     monkeypatch.setenv("URL_MAX_BYTES", "100")
     resp = _FakeStreamResponse(chunks=[b"<html><body>", b"A" * 200, b"</body></html>"])
     with patch("url_loader.socket.getaddrinfo", return_value=_mock_addrinfo(PUBLIC_IP)), patch.object(
@@ -260,7 +260,7 @@ def test_oversized_response_rejected(monkeypatch):
     ):
         with pytest.raises(Exception) as exc_info:
             load_url("https://example.com/huge")
-    assert "FILE_TOO_LARGE" in str(exc_info.value)
+    assert exc_info.value.code == "URL_TOO_LARGE"
 
 
 def test_empty_webpage_and_text_normalization():
@@ -308,7 +308,7 @@ def test_http_client_disables_env_proxies(monkeypatch):
 
 
 def test_https_to_http_downgrade_blocked_and_same_scheme_redirects_allowed():
-    """Security fix 2: HTTPS->HTTP redirects raise URL_UNSAFE; HTTPS->HTTPS and HTTP->HTTP work."""
+    """Security fix 2: HTTPS->HTTP redirects raise URL_BLOCKED; HTTPS->HTTPS and HTTP->HTTP work."""
     # 1. HTTPS -> HTTP downgrade rejected
     def fake_downgrade(self, method, url, **kwargs):
         return _FakeStreamResponse(status_code=302, headers={"location": "http://example.com/plain"})
@@ -318,7 +318,7 @@ def test_https_to_http_downgrade_blocked_and_same_scheme_redirects_allowed():
     ):
         with pytest.raises(Exception) as exc_info:
             load_url("https://example.com/secure")
-    assert "URL_UNSAFE" in str(exc_info.value)
+    assert exc_info.value.code == "URL_BLOCKED"
 
     # 2. HTTPS -> HTTPS allowed
     hop_https = 0

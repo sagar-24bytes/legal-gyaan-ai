@@ -18,16 +18,20 @@ from langchain_core.documents import Document
 
 try:
     from .chunking import chunk_documents
+    from .pdf_loader import _raise_app_error
     from .vectorstore import (
         add_document_chunks,
         delete_document_index,
+        get_document_chunk_count,
         get_vector_store,
     )
 except ImportError:
     from chunking import chunk_documents
+    from pdf_loader import _raise_app_error
     from vectorstore import (
         add_document_chunks,
         delete_document_index,
+        get_document_chunk_count,
         get_vector_store,
     )
 
@@ -216,6 +220,15 @@ def ingest_documents(
         persist_directory=persist_directory,
     )
     if existing_doc_id is not None:
+        existing_chunk_count = get_document_chunk_count(
+            existing_doc_id,
+            persist_directory=persist_directory,
+        )
+        if existing_chunk_count < 1:
+            _raise_app_error(
+                "INTERNAL_ERROR",
+                f"Duplicate document '{existing_doc_id}' was detected, but no indexed chunks exist in the vector store.",
+            )
         return IngestionOutcome(
             success=True,
             document_id=existing_doc_id,
@@ -225,7 +238,7 @@ def ingest_documents(
             title=resolved_title,
             url=resolved_url,
             num_pages=num_pages,
-            num_chunks=0,
+            num_chunks=existing_chunk_count,
             is_duplicate=True,
             duplicate_of=existing_doc_id,
             warnings=resolved_warnings,
