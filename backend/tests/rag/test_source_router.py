@@ -73,6 +73,8 @@ def test_pdf_dispatch_and_warnings():
         title=None,
         url=None,
         warnings=warnings,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
     )
     assert isinstance(res, IngestResult)
     assert res.warnings == warnings
@@ -96,6 +98,8 @@ def test_txt_dispatch():
         title=None,
         url=None,
         warnings=warnings,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
     )
     assert res.source_type == "txt"
     assert res.warnings == warnings
@@ -118,6 +122,8 @@ def test_pasted_text_dispatch_with_title():
         title="My Clause",
         url=None,
         warnings=[],
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
     )
     assert res.title == "My Clause"
 
@@ -140,6 +146,8 @@ def test_image_dispatch():
         title=None,
         url=None,
         warnings=warnings,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
     )
     assert res.source_type == "image"
 
@@ -171,6 +179,8 @@ def test_url_dispatch_and_final_url_fallback():
         title=None,
         url="https://example.com/final",
         warnings=[],
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
     )
     assert res.url == "https://example.com/final"
 
@@ -248,3 +258,144 @@ def test_loader_and_ingestion_exceptions_propagate():
         with pytest.raises(AppError) as exc_ingest:
             ingest_source("txt", "/tmp/ok.txt")
         assert exc_ingest.value.code == "INTERNAL_ERROR"
+
+
+# --- S-12: Database Integration Hooks & Rollback Validation (Real ChromaDB in tmp_path) ---
+
+
+def _setup_isolated_chroma(tmp_path, monkeypatch):
+    import os
+    from app.rag.vectorstore import reset_vector_stores
+
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
+    reset_vector_stores()
+
+
+def test_db_duplicate_callback_skips_indexing_and_persistence(tmp_path, monkeypatch):
+    """S-12 Test 1: find_duplicate_fn returning an existing ID skips vector creation and persist_metadata_fn."""
+    from app.rag.vectorstore import get_vector_store, reset_vector_stores
+
+    _setup_isolated_chroma(tmp_path, monkeypatch)
+    try:
+        text = "Clause 10: All disputes shall be settled through arbitration in Mumbai."
+        first = ingest_source("text", text, title="Arbitration Clause")
+
+        persist_calls = []
+        second = ingest_source(
+            "text",
+            text,
+            title="Arbitration Copy",
+            find_duplicate_fn=lambda h: first.document_id if h == first.content_hash else None,
+            persist_metadata_fn=lambda rec: persist_calls.append(rec),
+        )
+
+        assert second.document_id == first.document_id
+        assert second.duplicate_of == first.document_id
+        assert second.num_chunks == first.num_chunks
+        assert len(persist_calls) == 0
+        assert len(get_vector_store().get()["ids"]) == first.num_chunks
+    finally:
+        reset_vector_stores()
+
+
+def test_no_duplicate_found_and_metadata_persistence_succeeds(tmp_path, monkeypatch):
+    """S-12 Tests 2 & 4: When find_duplicate_fn returns None, vectors are stored and persist_metadata_fn receives metadata."""
+    from app.rag.vectorstore import document_exists, reset_vector_stores
+
+    _setup_isolated_chroma(tmp_path, monkeypatch)
+    try:
+        persisted = []
+        res = ingest_source(
+            "text",
+            "Section 7: Confidentiality obligations survive termination for three years.",
+            source_name="NDA Clause",
+            title="NDA Clause",
+            find_duplicate_fn=lambda _h: None,
+            persist_metadata_fn=lambda rec: persisted.append(rec),
+        )
+
+        assert res.duplicate_of is None
+        assert document_exists(res.document_id) is True
+        assert len(persisted) == 1
+        rec = persisted[0]
+        assert rec["document_id"] == res.document_id
+        assert rec["content_hash"] == res.content_hash
+        assert rec["source_type"] == "text"
+        assert rec["source_name"] == "NDA Clause"
+        assert rec["title"] == "NDA Clause"
+        assert rec["url"] is None
+        assert rec["num_pages"] == 1
+        assert rec["num_chunks"] == res.num_chunks
+    finally:
+        reset_vector_stores()
+
+
+def test_backward_compatibility_without_callbacks(tmp_path, monkeypatch):
+    """S-12 Test 3: Calling ingest_source() without callbacks preserves ChromaDB duplicate detection."""
+    from app.rag.vectorstore import reset_vector_stores
+
+    _setup_isolated_chroma(tmp_path, monkeypatch)
+    try:
+        text = "Notice Period: Tenant must provide 45 days written notice."
+        first = ingest_source("text", text, title="Notice")
+        second = ingest_source("text", text, title="Notice Copy")
+
+        assert second.document_id == first.document_id
+        assert second.duplicate_of == first.document_id
+        assert second.num_chunks == first.num_chunks
+    finally:
+        reset_vector_stores()
+
+
+def test_metadata_persistence_failure_rolls_back_only_new_vectors(tmp_path, monkeypatch):
+    """S-12 Test 5: DB persistence failure deletes newly indexed vectors, preserves unrelated docs, and re-raises."""
+    from app.rag.vectorstore import document_exists, get_vector_store, reset_vector_stores
+
+    _setup_isolated_chroma(tmp_path, monkeypatch)
+    try:
+        existing = ingest_source(
+            "text",
+            "Existing Document: Landlord shall maintain structural integrity.",
+            title="Existing Doc",
+        )
+
+        def failing_persist(_rec):
+            raise RuntimeError("Simulated SQLite commit failure")
+
+        with pytest.raises(RuntimeError, match="Simulated SQLite commit failure"):
+            ingest_source(
+                "text",
+                "Failing Document: Tenant shall pay utility bills monthly.",
+                title="Failing Doc",
+                persist_metadata_fn=failing_persist,
+            )
+
+        # Unrelated existing document remains intact; only failed document's vectors were rolled back
+        assert document_exists(existing.document_id) is True
+        assert len(get_vector_store().get()["ids"]) == existing.num_chunks
+    finally:
+        reset_vector_stores()
+
+
+def test_rollback_cleanup_failure_preserves_original_exception(tmp_path, monkeypatch, caplog):
+    """S-12 Test 6: Cleanup failure logs an error without masking the original persistence exception."""
+    from app.rag.vectorstore import reset_vector_stores
+
+    _setup_isolated_chroma(tmp_path, monkeypatch)
+    try:
+        def failing_persist(_rec):
+            raise RuntimeError("Original DB error")
+
+        with patch("app.rag.ingestion.delete_document_index", side_effect=OSError("Chroma cleanup crashed")):
+            with pytest.raises(RuntimeError, match="Original DB error"):
+                ingest_source(
+                    "text",
+                    "Indemnity Clause: Each party indemnifies the other against losses.",
+                    title="Indemnity",
+                    persist_metadata_fn=failing_persist,
+                )
+
+        assert "Vector rollback failed" in caplog.text
+    finally:
+        reset_vector_stores()

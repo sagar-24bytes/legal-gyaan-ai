@@ -6,6 +6,8 @@ invokes the common RAG ingestion pipeline, and returns a validated IngestResult 
 Owned by: Sagar (Complete RAG Pipeline).
 """
 
+from typing import Any, Callable
+
 from app.errors import AppError
 from app.schemas.contracts import IngestResult, SourceType
 
@@ -36,6 +38,8 @@ def ingest_source(
     source_input: str,
     source_name: str | None = None,
     title: str | None = None,
+    find_duplicate_fn: Callable[[str], str | None] | None = None,
+    persist_metadata_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> IngestResult:
     """
     Routes a source input to its corresponding loader, runs the common ingestion
@@ -76,6 +80,8 @@ def ingest_source(
         title=title,
         url=resolved_url,
         warnings=warnings,
+        find_duplicate_fn=find_duplicate_fn,
+        persist_metadata_fn=persist_metadata_fn,
     )
 
     # 4. Convert IngestionOutcome into the canonical IngestResult contract
