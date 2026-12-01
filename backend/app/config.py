@@ -25,10 +25,42 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
 
     # Local Storage Paths (Master Plan §10.1)
+    # Default relative paths match Master Plan §10.1 specification
     DATA_DIR: str = "./backend/data"
     CHROMA_DIR: str = "./backend/data/chroma"
     SQLITE_PATH: str = "./backend/data/app.db"
     UPLOAD_DIR: str = "./backend/data/uploads"
+
+    # SQLite Concurrency & Lock Timeout (Task O-Integration-06A)
+    SQLITE_BUSY_TIMEOUT_S: float = 15.0
+
+    @property
+    def repo_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _resolve_storage_path(self, value: str) -> Path:
+        candidate = Path(value).expanduser()
+        return (candidate if candidate.is_absolute() else self.repo_root / candidate).resolve()
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        """Resolve DATA_DIR cleanly against repo_root if relative."""
+        return self._resolve_storage_path(self.DATA_DIR)
+
+    @property
+    def resolved_chroma_dir(self) -> Path:
+        """Resolve CHROMA_DIR cleanly against repo_root if relative."""
+        return self._resolve_storage_path(self.CHROMA_DIR)
+
+    @property
+    def resolved_sqlite_path(self) -> Path:
+        """Resolve SQLITE_PATH cleanly against repo_root if relative."""
+        return self._resolve_storage_path(self.SQLITE_PATH)
+
+    @property
+    def resolved_upload_dir(self) -> Path:
+        """Resolve UPLOAD_DIR cleanly against repo_root if relative."""
+        return self._resolve_storage_path(self.UPLOAD_DIR)
 
     # Ollama LLM Configuration (Master Plan §2.3, §10.1)
     OLLAMA_BASE_URL: str = "http://localhost:11434"

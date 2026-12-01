@@ -205,8 +205,9 @@ def create_db_engine(sqlite_path: str | None = None) -> Engine:
     """
     Factory creating a configured SQLAlchemy engine for SQLite.
     Resolves relative paths cleanly.
+    Passes configured timeout to SQLite connect_args for safe multi-process/thread concurrency.
     """
-    raw_path = sqlite_path or settings.SQLITE_PATH
+    raw_path = sqlite_path or str(settings.resolved_sqlite_path)
     if raw_path == ":memory:" or raw_path.startswith("sqlite://"):
         url = raw_path if raw_path.startswith("sqlite://") else f"sqlite:///{raw_path}"
     else:
@@ -215,7 +216,10 @@ def create_db_engine(sqlite_path: str | None = None) -> Engine:
 
     return sa.create_engine(
         url,
-        connect_args={"check_same_thread": False},  # Needed for FastAPI / multi-threading
+        connect_args={
+            "check_same_thread": False,  # Needed for FastAPI / multi-threading
+            "timeout": float(getattr(settings, "SQLITE_BUSY_TIMEOUT_S", 15.0)),  # SQLite busy timeout in seconds
+        },
         echo=False,
     )
 

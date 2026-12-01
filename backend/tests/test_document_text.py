@@ -40,6 +40,37 @@ def test_db(tmp_path):
     engine.dispose()
 
 
+def make_fake_ingest(mock_result: IngestResult):
+    """Simulate canonical RAG ingest_source invoking reservation & persistence callbacks."""
+    def _fake_ingest(
+        *,
+        source_type,
+        source_input,
+        source_name=None,
+        title=None,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
+        rollback_reservation_fn=None,
+    ):
+        if find_duplicate_fn is not None:
+            find_duplicate_fn(mock_result.content_hash)
+        if persist_metadata_fn is not None:
+            persist_metadata_fn({
+                "document_id": mock_result.document_id,
+                "content_hash": mock_result.content_hash,
+                "source_type": mock_result.source_type,
+                "source_name": mock_result.source_name,
+                "title": mock_result.title,
+                "url": mock_result.url,
+                "num_pages": mock_result.num_pages,
+                "num_chunks": mock_result.num_chunks,
+                "warnings": mock_result.warnings,
+            })
+        return mock_result
+
+    return _fake_ingest
+
+
 # ===========================================================================
 # 1-2. Valid Text Ingestion and Optional Title
 # ===========================================================================
@@ -58,17 +89,20 @@ def test_01_valid_pasted_text_ingestion(test_db):
         warnings=[],
     )
 
-    with patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+    with patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
         res = ingest_text(request=req, db=test_db)
 
         assert res.document_id == mock_result.document_id
         assert res.source_type == "text"
-        mock_ingest.assert_called_once_with(
-            source_type="text",
-            source_input=text_content,
-            source_name="Pasted Text",
-            title=None,
-        )
+        mock_ingest.assert_called_once()
+        call_kwargs = mock_ingest.call_args.kwargs
+        assert call_kwargs["source_type"] == "text"
+        assert call_kwargs["source_input"] == text_content
+        assert call_kwargs["source_name"] == "Pasted Text"
+        assert call_kwargs["title"] is None
+        assert callable(call_kwargs["find_duplicate_fn"])
+        assert callable(call_kwargs["persist_metadata_fn"])
+        assert callable(call_kwargs["rollback_reservation_fn"])
 
         db_doc = test_db.query(Document).filter_by(document_id=mock_result.document_id).first()
         assert db_doc is not None
@@ -92,16 +126,19 @@ def test_02_pasted_text_with_optional_title(test_db):
         warnings=[],
     )
 
-    with patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+    with patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
         res = ingest_text(request=req, db=test_db)
 
         assert res.title == custom_title
-        mock_ingest.assert_called_once_with(
-            source_type="text",
-            source_input=text_content,
-            source_name=custom_title,
-            title=custom_title,
-        )
+        mock_ingest.assert_called_once()
+        call_kwargs = mock_ingest.call_args.kwargs
+        assert call_kwargs["source_type"] == "text"
+        assert call_kwargs["source_input"] == text_content
+        assert call_kwargs["source_name"] == custom_title
+        assert call_kwargs["title"] == custom_title
+        assert callable(call_kwargs["find_duplicate_fn"])
+        assert callable(call_kwargs["persist_metadata_fn"])
+        assert callable(call_kwargs["rollback_reservation_fn"])
 
         db_doc = test_db.query(Document).filter_by(document_id=mock_result.document_id).first()
         assert db_doc.title == custom_title
@@ -192,7 +229,7 @@ def test_10_database_failure_rolls_back(test_db):
         warnings=[],
     )
 
-    with patch("app.services.document_service.ingest_source", return_value=mock_result), \
+    with patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)), \
          patch.object(test_db, "commit", side_effect=RuntimeError("SQLite write lock")):
 
         with pytest.raises(AppError) as exc_info:

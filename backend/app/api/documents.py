@@ -10,13 +10,22 @@ Endpoints:
 - POST /documents/url: Ingest public HTTP/HTTPS webpages.
 """
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from sqlalchemy.orm import Session
 
-from app.schemas.api import TextIngestRequest, UrlIngestRequest
+from app.schemas.api import (
+    DocumentDeleteResponse,
+    DocumentListResponse,
+    DocumentMetadataResponse,
+    TextIngestRequest,
+    UrlIngestRequest,
+)
 from app.schemas.contracts import IngestResult
 from app.services.db import get_db
 from app.services.document_service import (
+    delete_document,
+    get_document,
+    list_documents,
     process_file_upload,
     process_text_ingest,
     process_url_ingest,
@@ -65,3 +74,31 @@ def ingest_url(
 ) -> IngestResult:
     """Accept webpage URL, validate with SSRF protection, ingest, and persist metadata."""
     return process_url_ingest(request=request, db=db)
+
+
+@router.get("", response_model=DocumentListResponse, summary="List Documents")
+def list_documents_endpoint(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> dict:
+    """List ingested documents ordered newest-first."""
+    return list_documents(db=db, limit=limit, offset=offset)
+
+
+@router.get("/{document_id}", response_model=DocumentMetadataResponse, summary="Get Document")
+def get_document_endpoint(
+    document_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Retrieve metadata for a single document."""
+    return get_document(document_id=document_id, db=db)
+
+
+@router.delete("/{document_id}", response_model=DocumentDeleteResponse, summary="Delete Document")
+def delete_document_endpoint(
+    document_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Delete a document record and remove canonical vectors only on final reference."""
+    return delete_document(document_id=document_id, db=db)

@@ -44,8 +44,8 @@ class RetrievedChunk(BaseModel):
     chunk_id: str
     document_id: str = Field(
         ...,
-        pattern=r"^doc_[0-9a-fA-F]{32}$",
-        description="Parent document ID in format 'doc_' followed by 32 hex characters",
+        pattern=r"^(?:doc_[0-9a-fA-F]{32})?$",
+        description="Document ID; empty only for internal canonical retrieval before FastAPI metadata projection",
     )
     text: str
     source_type: SourceType

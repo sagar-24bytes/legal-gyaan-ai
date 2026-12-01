@@ -13,6 +13,7 @@ Orchestrates:
 6. Safe file cleanup on failure.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import ipaddress
 import logging
@@ -20,11 +21,12 @@ import os
 from pathlib import Path
 import shutil
 import socket
-from typing import Any, Tuple
+from typing import Any, Callable, Tuple
 import urllib.parse
 import uuid
 
 from fastapi import UploadFile
+import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -41,6 +43,40 @@ CARRIER_GRADE_NAT = ipaddress.ip_network("100.64.0.0/10")
 
 
 # ---------------------------------------------------------------------------
+# Structured Reservation Result (Task O-Integration-06A)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DuplicateReservation:
+    """
+    FastAPI-side structured reservation result for RAG duplicate detection.
+    Communicates SQLite lock state and canonical vector readiness to RAG
+    without coupling RAG to SQLAlchemy.
+
+    Supported reservation_status values:
+    - 'NEW': No prior committed canonical document. Current transaction owns
+             the exclusive reservation for indexing.
+    - 'READY': An existing committed document is in 'ready' status. Canonical
+               vectors are confirmed indexed and reusable.
+    - 'DELETING': A concurrent deletion is in-flight for this content hash.
+                  Ingestion must not reuse or overwrite; retryable.
+    - 'FAILED': An existing document record failed or has 0 chunks.
+    """
+    content_ready: bool
+    canonical_document_id: str | None
+    canonical_chunk_count: int
+    reservation_status: str
+
+    def __post_init__(self) -> None:
+        valid_statuses = {"NEW", "READY", "DELETING", "FAILED"}
+        if self.reservation_status not in valid_statuses:
+            raise ValueError(
+                f"Invalid reservation_status '{self.reservation_status}'. "
+                f"Must be one of {valid_statuses}."
+            )
+
+
+# ---------------------------------------------------------------------------
 # Magic Byte Signatures & Extensions
 # ---------------------------------------------------------------------------
 
@@ -50,13 +86,15 @@ EXTENSION_MAP: dict[str, SourceType] = {
     ".png": "image",
     ".jpg": "image",
     ".jpeg": "image",
+    ".tif": "image",
+    ".tiff": "image",
 }
 
 
 def detect_file_signature(header_bytes: bytes) -> str | None:
     """
     Detect file format based on header magic bytes.
-    Returns: 'pdf', 'png', 'jpg', 'txt', or None.
+    Returns: 'pdf', 'png', 'jpg', 'tiff', 'txt', or None.
     """
     if len(header_bytes) == 0:
         return None
@@ -66,6 +104,9 @@ def detect_file_signature(header_bytes: bytes) -> str | None:
         return "png"
     if header_bytes.startswith(b"\xff\xd8\xff"):
         return "jpg"
+    # TIFF: Little-endian (II*\x00) or Big-endian (MM\x00*)
+    if header_bytes.startswith(b"II*\x00") or header_bytes.startswith(b"MM\x00*"):
+        return "tiff"
 
     # TXT check: should not contain null bytes and should decode as utf-8 or ascii
     if b"\x00" not in header_bytes:
@@ -97,17 +138,22 @@ def validate_and_save_upload(file: UploadFile) -> tuple[Path, SourceType, str]:
     """
     orig_name = file.filename or ""
     if not orig_name or "." not in orig_name:
-        raise AppError("UNSUPPORTED_TYPE", "File must have a valid extension (.pdf, .txt, .png, .jpg, .jpeg)")
+        raise AppError("UNSUPPORTED_TYPE", "File must have a valid extension (.pdf, .txt, .png, .jpg, .jpeg, .tif, .tiff)")
 
     ext = Path(orig_name).suffix.lower()
     if ext not in EXTENSION_MAP:
-        raise AppError("UNSUPPORTED_TYPE", f"Unsupported file extension '{ext}'. Allowed: PDF, TXT, PNG, JPG, JPEG")
+        raise AppError("UNSUPPORTED_TYPE", f"Unsupported file extension '{ext}'. Allowed: PDF, TXT, PNG, JPG, JPEG, TIFF")
 
     expected_source_type = EXTENSION_MAP[ext]
-    expected_fmt = "jpg" if ext in [".jpg", ".jpeg"] else ext.lstrip(".")
+    if ext in [".jpg", ".jpeg"]:
+        expected_fmt = "jpg"
+    elif ext in [".tif", ".tiff"]:
+        expected_fmt = "tiff"
+    else:
+        expected_fmt = ext.lstrip(".")
 
     # Ensure uploads directory exists
-    upload_dir = Path(settings.UPLOAD_DIR)
+    upload_dir = settings.resolved_upload_dir
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     # Read first chunk for magic bytes inspection
@@ -242,59 +288,220 @@ def validate_pasted_text(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# SQLite Document Metadata Persistence
+# Callback Factories for Canonical RAG Integration (Task O-Integration-06A)
 # ---------------------------------------------------------------------------
 
-def persist_document_metadata(
-    db: Session,
-    ingest_result: IngestResult,
-    stored_path: str | None = None,
-) -> Document:
+def make_duplicate_finder(db: Session) -> Callable[[str], DuplicateReservation]:
     """
-    Persist document metadata into SQLite database.
-    Conforms to Master Plan §8.5 Document model.
+    Factory creating a duplicate detection callback for RAG.
+    
+    Guarantees:
+    1. Acquires SQLite `BEGIN IMMEDIATE` write lock before reading the database.
+       Prevents concurrent ingestion races where two requests see 'no record'
+       and both attempt expensive Chroma vector embeddings.
+    2. Queries committed documents by content_hash.
+    3. Detects in-flight 'deleting' documents (returns 'DELETING' status).
+    4. Identifies canonical document from existing committed 'ready' documents.
+    5. Returns structured DuplicateReservation without coupling RAG to SQLAlchemy.
+    6. Keeps transaction/reservation active until metadata persistence or rollback.
     """
-    doc = Document(
-        document_id=ingest_result.document_id,
-        source_type=ingest_result.source_type,
-        source_name=ingest_result.source_name,
-        title=ingest_result.title,
-        url=ingest_result.url,
-        num_pages=ingest_result.num_pages,
-        num_chunks=ingest_result.num_chunks,
-        status="ready",
-        warnings=ingest_result.warnings,
-        content_hash=ingest_result.content_hash,
-        stored_path=stored_path,
-        created_at=datetime.now(timezone.utc),
-    )
+    def find_duplicate(content_hash: str) -> DuplicateReservation:
+        if not content_hash or not isinstance(content_hash, str):
+            raise ValueError("A valid non-empty content_hash string is required.")
 
-    try:
-        db.add(doc)
-        db.commit()
-        db.refresh(doc)
-        logger.info("Persisted metadata for document '%s' in SQLite.", doc.document_id)
-        return doc
-    except Exception as exc:
-        db.rollback()
-        logger.exception("Failed to persist document metadata for '%s': %s", ingest_result.document_id, exc)
-        raise AppError("INTERNAL_ERROR", "Failed to save document metadata in database") from exc
+        # 1. Acquire SQLite write reservation via BEGIN IMMEDIATE
+        # Roll back any stale read transaction before upgrading to IMMEDIATE write lock
+        if db.in_transaction():
+            db.rollback()
+        db.execute(sa.text("BEGIN IMMEDIATE"))
+
+        # 2. Query documents matching content_hash
+        docs = (
+            db.query(Document)
+            .filter(Document.content_hash == content_hash)
+            .order_by(Document.created_at.asc())
+            .all()
+        )
+
+        if not docs:
+            # Clean new document: transaction holds write lock for upcoming indexing
+            return DuplicateReservation(
+                content_ready=False,
+                canonical_document_id=None,
+                canonical_chunk_count=0,
+                reservation_status="NEW",
+            )
+
+        # 3. Check if any record is in 'deleting' status
+        for d in docs:
+            if d.status == "deleting":
+                return DuplicateReservation(
+                    content_ready=False,
+                    canonical_document_id=d.document_id,
+                    canonical_chunk_count=0,
+                    reservation_status="DELETING",
+                )
+
+        # 4. Check for committed 'ready' canonical document
+        ready_docs = [d for d in docs if d.status == "ready"]
+        if ready_docs:
+            canonical_doc = ready_docs[0]
+            chunk_count = canonical_doc.num_chunks or 0
+            if chunk_count >= 1:
+                return DuplicateReservation(
+                    content_ready=True,
+                    canonical_document_id=canonical_doc.document_id,
+                    canonical_chunk_count=chunk_count,
+                    reservation_status="READY",
+                )
+            else:
+                return DuplicateReservation(
+                    content_ready=False,
+                    canonical_document_id=canonical_doc.document_id,
+                    canonical_chunk_count=0,
+                    reservation_status="FAILED",
+                )
+
+        # Unready or failed documents
+        return DuplicateReservation(
+            content_ready=False,
+            canonical_document_id=docs[0].document_id,
+            canonical_chunk_count=0,
+            reservation_status="FAILED",
+        )
+
+    return find_duplicate
+
+
+def make_metadata_persister(
+    db: Session,
+    stored_path: str | None = None,
+    warnings: list[str] | None = None,
+) -> Callable[[dict[str, Any]], Document]:
+    """
+    Factory creating a metadata persistence callback for RAG.
+    
+    Guarantees:
+    1. Inserts a new distinct document record for every successful ingestion event.
+    2. Retains source-specific metadata, original filename/URL/title, and stored_path.
+    3. Persists status='ready' only after canonical indexing succeeded or was verified.
+    4. Commits the shared SQLAlchemy transaction, releasing the SQLite write lock.
+    5. Never persists 'duplicate_of' as a database field (documents table has strictly 12 columns).
+    """
+    accumulated_warnings = list(warnings or [])
+
+    def persist_metadata(metadata_record: dict[str, Any]) -> Document:
+        doc_id = metadata_record.get("document_id")
+        if not doc_id:
+            raise ValueError("Metadata record must include a non-empty 'document_id'.")
+
+        content_hash = metadata_record.get("content_hash")
+        if not content_hash:
+            raise ValueError("Metadata record must include a non-empty 'content_hash'.")
+
+        source_type = metadata_record.get("source_type")
+        if not source_type:
+            raise ValueError("Metadata record must include a valid 'source_type'.")
+
+        source_name = metadata_record.get("source_name") or "Untitled Document"
+        title = metadata_record.get("title")
+        url = metadata_record.get("url")
+        num_pages = metadata_record.get("num_pages") or 0
+        num_chunks = metadata_record.get("num_chunks") or 0
+        record_warnings = metadata_record.get("warnings") or []
+
+        doc = Document(
+            document_id=doc_id,
+            source_type=source_type,
+            source_name=source_name,
+            title=title,
+            url=url,
+            num_pages=num_pages,
+            num_chunks=num_chunks,
+            status="ready",
+            warnings=accumulated_warnings + record_warnings,
+            content_hash=content_hash,
+            stored_path=stored_path,
+            created_at=datetime.now(timezone.utc),
+        )
+
+        try:
+            db.add(doc)
+            db.commit()
+            db.refresh(doc)
+            logger.info("Committed metadata record for document_id '%s' in SQLite.", doc.document_id)
+            return doc
+        except Exception as exc:
+            db.rollback()
+            logger.exception("Failed to persist document metadata for '%s': %s", doc_id, exc)
+            raise AppError("INTERNAL_ERROR", "Failed to save document metadata in database") from exc
+
+    return persist_metadata
+
+
+def make_reservation_rollbacker(db: Session) -> Callable[[], None]:
+    """
+    Factory creating an idempotent reservation rollbacker callback.
+    
+    Guarantees:
+    1. Rolls back an active transaction and releases the SQLite write reservation.
+    2. Idempotent: safe to invoke multiple times without raising errors.
+    3. Catches and logs database rollback exceptions so the original application
+       exception (e.g. EXTRACTION_FAILED, FILE_TOO_LARGE) is never masked.
+    """
+    def rollback_reservation() -> None:
+        try:
+            if db.in_transaction():
+                db.rollback()
+                logger.info("Rolled back active SQLite reservation transaction.")
+        except Exception as exc:
+            logger.warning("Error during SQLite reservation rollback: %s", exc)
+
+    return rollback_reservation
 
 
 # ---------------------------------------------------------------------------
 # High-Level Ingestion Orchestrators
 # ---------------------------------------------------------------------------
 
+def _ingest_with_reservation(
+    *,
+    source_type: SourceType,
+    source_input: str,
+    source_name: str,
+    title: str | None,
+    db: Session,
+    stored_path: str | None,
+) -> IngestResult:
+    """Invoke the RAG boundary with the shared SQLite reservation callbacks."""
+    rollback_reservation_fn = make_reservation_rollbacker(db)
+    try:
+        return ingest_source(
+            source_type=source_type,
+            source_input=source_input,
+            source_name=source_name,
+            title=title,
+            find_duplicate_fn=make_duplicate_finder(db),
+            persist_metadata_fn=make_metadata_persister(db, stored_path=stored_path),
+            rollback_reservation_fn=rollback_reservation_fn,
+        )
+    except Exception:
+        rollback_reservation_fn()
+        raise
+
+
 def process_file_upload(file: UploadFile, db: Session) -> IngestResult:
-    """Orchestrate file upload, validation, RAG ingestion, and persistence."""
+    """Orchestrate file upload, validation, RAG ingestion, and SQLite persistence."""
     saved_path, source_type, orig_name = validate_and_save_upload(file)
 
     try:
-        # Call Sagar's RAG ingestion function
-        ingest_result = ingest_source(
+        return _ingest_with_reservation(
             source_type=source_type,
             source_input=str(saved_path.resolve()),
             source_name=orig_name,
+            title=None,
+            db=db,
+            stored_path=str(saved_path.resolve()),
         )
     except AppError:
         saved_path.unlink(missing_ok=True)
@@ -304,34 +511,27 @@ def process_file_upload(file: UploadFile, db: Session) -> IngestResult:
         logger.error("RAG ingestion pipeline not implemented: %s", exc)
         raise AppError(
             "INTERNAL_ERROR",
-            "RAG ingestion module is not yet available on the server"
+            "RAG ingestion module is not yet available on the server",
         ) from exc
     except Exception as exc:
         saved_path.unlink(missing_ok=True)
         logger.exception("Unexpected error during RAG ingestion of '%s': %s", orig_name, exc)
         raise AppError("EXTRACTION_FAILED", f"Failed to ingest document: {exc}") from exc
 
-    # Persist in SQLite
-    try:
-        persist_document_metadata(db, ingest_result, stored_path=str(saved_path.resolve()))
-    except Exception:
-        saved_path.unlink(missing_ok=True)
-        raise
-
-    return ingest_result
-
 
 def process_text_ingest(request: TextIngestRequest, db: Session) -> IngestResult:
-    """Orchestrate pasted text validation, RAG ingestion, and persistence."""
+    """Orchestrate pasted text validation, RAG ingestion, and SQLite persistence."""
     clean_text = validate_pasted_text(request.text)
     source_name = request.title or "Pasted Text"
 
     try:
-        ingest_result = ingest_source(
+        return _ingest_with_reservation(
             source_type="text",
             source_input=clean_text,
             source_name=source_name,
             title=request.title,
+            db=db,
+            stored_path=None,
         )
     except AppError:
         raise
@@ -339,26 +539,25 @@ def process_text_ingest(request: TextIngestRequest, db: Session) -> IngestResult
         logger.error("RAG ingestion pipeline not implemented: %s", exc)
         raise AppError(
             "INTERNAL_ERROR",
-            "RAG ingestion module is not yet available on the server"
+            "RAG ingestion module is not yet available on the server",
         ) from exc
     except Exception as exc:
         logger.exception("Unexpected error during text ingestion: %s", exc)
         raise AppError("EXTRACTION_FAILED", f"Failed to process pasted text: {exc}") from exc
 
-    persist_document_metadata(db, ingest_result, stored_path=None)
-    return ingest_result
-
 
 def process_url_ingest(request: UrlIngestRequest, db: Session) -> IngestResult:
-    """Orchestrate URL validation, SSRF checks, RAG ingestion, and persistence."""
+    """Orchestrate URL validation, SSRF checks, RAG ingestion, and SQLite persistence."""
     clean_url = validate_url_safety(request.url)
 
     try:
-        ingest_result = ingest_source(
+        return _ingest_with_reservation(
             source_type="url",
             source_input=clean_url,
             source_name=clean_url,
             title=request.title,
+            db=db,
+            stored_path=None,
         )
     except AppError:
         raise
@@ -366,11 +565,168 @@ def process_url_ingest(request: UrlIngestRequest, db: Session) -> IngestResult:
         logger.error("RAG ingestion pipeline not implemented: %s", exc)
         raise AppError(
             "INTERNAL_ERROR",
-            "RAG ingestion module is not yet available on the server"
+            "RAG ingestion module is not yet available on the server",
         ) from exc
     except Exception as exc:
         logger.exception("Unexpected error during URL ingestion: %s", exc)
         raise AppError("URL_FETCH_FAILED", f"Failed to ingest URL: {exc}") from exc
 
-    persist_document_metadata(db, ingest_result, stored_path=None)
-    return ingest_result
+
+# ---------------------------------------------------------------------------
+# Document Listing, Retrieval & Reference-Aware Deletion
+# ---------------------------------------------------------------------------
+
+def serialize_document(doc: Document) -> dict[str, Any]:
+    """Serialize a Document ORM instance for API responses."""
+    return {
+        "document_id": doc.document_id,
+        "source_type": doc.source_type,
+        "source_name": doc.source_name,
+        "title": doc.title,
+        "url": doc.url,
+        "num_pages": doc.num_pages,
+        "num_chunks": doc.num_chunks,
+        "status": doc.status,
+        "warnings": list(doc.warnings or []),
+        "content_hash": doc.content_hash,
+        "created_at": doc.created_at.isoformat(),
+    }
+
+
+def list_documents(db: Session, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    """Return paginated list of documents ordered newest-first."""
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    total = db.query(Document).count()
+    rows = (
+        db.query(Document)
+        .order_by(Document.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {"items": [serialize_document(row) for row in rows], "total": total}
+
+
+def get_document(document_id: str, db: Session) -> dict[str, Any]:
+    """Fetch a single document metadata record by ID."""
+    doc = db.query(Document).filter(Document.document_id == document_id).first()
+    if doc is None:
+        raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
+    return serialize_document(doc)
+
+
+def _remove_stored_file(stored_path: str | None) -> None:
+    """Safely remove an uploaded file inside settings.resolved_upload_dir."""
+    if not stored_path:
+        return
+    try:
+        candidate = Path(stored_path).resolve()
+        upload_root = settings.resolved_upload_dir.resolve()
+        if candidate == upload_root or upload_root not in candidate.parents:
+            logger.error("Refusing to remove stored file outside upload directory: %s", candidate)
+            return
+        candidate.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Could not remove uploaded document file '%s'.", stored_path)
+
+
+def delete_document(document_id: str, db: Session) -> dict[str, Any]:
+    """Delete one document record without deleting shared canonical vectors."""
+    if db.in_transaction():
+        db.rollback()
+    try:
+        db.execute(sa.text("BEGIN IMMEDIATE"))
+        doc = db.query(Document).filter(Document.document_id == document_id).first()
+        if doc is None:
+            db.rollback()
+            raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
+
+        content_hash = doc.content_hash
+        stored_path = doc.stored_path
+        reference_count = 0
+        if content_hash:
+            reference_count = (
+                db.query(Document)
+                .filter(Document.content_hash == content_hash)
+                .count()
+            )
+
+        # Shared content: remove only this document row and its own uploaded file.
+        if reference_count > 1:
+            db.delete(doc)
+            db.commit()
+            _remove_stored_file(stored_path)
+            return {
+                "document_id": document_id,
+                "deleted": True,
+                "canonical_index_deleted": False,
+            }
+
+        # Last reference: persist DELETING before touching Chroma. This makes retries safe.
+        doc.status = "deleting"
+        db.commit()
+    except AppError:
+        if db.in_transaction():
+            db.rollback()
+        raise
+    except Exception:
+        if db.in_transaction():
+            db.rollback()
+        raise
+
+    if content_hash:
+        try:
+            from app.rag import delete_content_index
+            delete_content_index(content_hash)
+        except NotImplementedError as exc:
+            raise AppError(
+                "INTERNAL_ERROR",
+                "Canonical vector deletion is not available yet; document remains in deleting state for retry.",
+            ) from exc
+        except Exception as exc:
+            logger.exception("Canonical index deletion failed for %s.", document_id)
+            raise AppError(
+                "INTERNAL_ERROR",
+                "Canonical vector deletion failed; document remains in deleting state for retry.",
+            ) from exc
+
+    # Reacquire the SQLite writer lock and verify this is still the final reference.
+    if db.in_transaction():
+        db.rollback()
+    try:
+        db.execute(sa.text("BEGIN IMMEDIATE"))
+        current = db.query(Document).filter(Document.document_id == document_id).first()
+        if current is None:
+            db.commit()
+            _remove_stored_file(stored_path)
+            return {"document_id": document_id, "deleted": True, "canonical_index_deleted": bool(content_hash)}
+        other_refs = (
+            db.query(Document)
+            .filter(Document.content_hash == content_hash, Document.document_id != document_id)
+            .count()
+            if content_hash else 0
+        )
+        if other_refs:
+            current.status = "ready"
+            db.commit()
+            raise AppError(
+                "INTERNAL_ERROR",
+                "A concurrent reference appeared during deletion; canonical index was retained for safety.",
+            )
+        db.delete(current)
+        db.commit()
+    except AppError:
+        if db.in_transaction():
+            db.rollback()
+        raise
+    except Exception:
+        if db.in_transaction():
+            db.rollback()
+        raise
+    _remove_stored_file(stored_path)
+    return {
+        "document_id": document_id,
+        "deleted": True,
+        "canonical_index_deleted": bool(content_hash),
+    }

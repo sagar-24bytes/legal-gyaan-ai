@@ -39,9 +39,9 @@ logger = logging.getLogger("legal_gyaan_ai")
 
 def init_storage_directories() -> None:
     """Ensure local directories exist."""
-    os.makedirs(settings.DATA_DIR, exist_ok=True)
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    os.makedirs(settings.CHROMA_DIR, exist_ok=True)
+    settings.resolved_data_dir.mkdir(parents=True, exist_ok=True)
+    settings.resolved_upload_dir.mkdir(parents=True, exist_ok=True)
+    settings.resolved_chroma_dir.mkdir(parents=True, exist_ok=True)
 
 
 @asynccontextmanager
@@ -54,7 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Initializing Legal Gyaan AI application...")
     init_storage_directories()
     init_db()
-    logger.info("Local storage directories verified at '%s'", settings.DATA_DIR)
+    logger.info("Local storage directories verified at '%s'", settings.resolved_data_dir)
 
     yield
 

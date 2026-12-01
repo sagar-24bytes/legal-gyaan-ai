@@ -53,6 +53,37 @@ def make_upload_file(filename: str, content: bytes) -> UploadFile:
     return UploadFile(filename=filename, file=io.BytesIO(content))
 
 
+def make_fake_ingest(mock_result: IngestResult):
+    """Simulate canonical RAG ingest_source invoking reservation & persistence callbacks."""
+    def _fake_ingest(
+        *,
+        source_type,
+        source_input,
+        source_name=None,
+        title=None,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
+        rollback_reservation_fn=None,
+    ):
+        if find_duplicate_fn is not None:
+            find_duplicate_fn(mock_result.content_hash)
+        if persist_metadata_fn is not None:
+            persist_metadata_fn({
+                "document_id": mock_result.document_id,
+                "content_hash": mock_result.content_hash,
+                "source_type": mock_result.source_type,
+                "source_name": mock_result.source_name,
+                "title": mock_result.title,
+                "url": mock_result.url,
+                "num_pages": mock_result.num_pages,
+                "num_chunks": mock_result.num_chunks,
+                "warnings": mock_result.warnings,
+            })
+        return mock_result
+
+    return _fake_ingest
+
+
 # ===========================================================================
 # 1-4. Valid Upload Formats (PDF, TXT, PNG, JPG)
 # ===========================================================================
@@ -74,7 +105,7 @@ def test_01_valid_pdf_upload(test_db, tmp_path):
     )
 
     with patch("app.services.document_service.settings.UPLOAD_DIR", str(tmp_path / "uploads")), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
 
         res = upload_document(file=file, db=test_db)
 
@@ -232,7 +263,7 @@ def test_10_uuid_based_disk_filename_and_not_original(test_db, tmp_path):
 
     upload_folder = tmp_path / "uploads"
     with patch("app.services.document_service.settings.UPLOAD_DIR", str(upload_folder)), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
 
         upload_document(file=file, db=test_db)
 
@@ -246,12 +277,15 @@ def test_10_uuid_based_disk_filename_and_not_original(test_db, tmp_path):
         assert len(stem) == 32, "Disk filename stem must be a 32-character hex UUID"
         assert "evil_path_name" not in str(saved_file)
 
-        # Verify RAG was passed the saved disk path
-        mock_ingest.assert_called_once_with(
-            source_type="pdf",
-            source_input=str(saved_file.resolve()),
-            source_name=user_filename,
-        )
+        # Verify RAG was passed the saved disk path and reservation callbacks
+        mock_ingest.assert_called_once()
+        call_kwargs = mock_ingest.call_args.kwargs
+        assert call_kwargs["source_type"] == "pdf"
+        assert call_kwargs["source_input"] == str(saved_file.resolve())
+        assert call_kwargs["source_name"] == user_filename
+        assert callable(call_kwargs["find_duplicate_fn"])
+        assert callable(call_kwargs["persist_metadata_fn"])
+        assert callable(call_kwargs["rollback_reservation_fn"])
 
 
 def test_11_original_filename_preserved_as_metadata(test_db, tmp_path):
@@ -269,7 +303,7 @@ def test_11_original_filename_preserved_as_metadata(test_db, tmp_path):
     )
 
     with patch("app.services.document_service.settings.UPLOAD_DIR", str(tmp_path / "uploads")), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result):
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)):
 
         res = upload_document(file=file, db=test_db)
         assert res.source_name == orig_name
@@ -333,7 +367,7 @@ def test_16_database_failure_cleans_up_file_and_rolls_back(test_db, tmp_path):
     )
 
     with patch("app.services.document_service.settings.UPLOAD_DIR", str(upload_folder)), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result), \
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)), \
          patch.object(test_db, "commit", side_effect=RuntimeError("Disk write error")):
 
         with pytest.raises(AppError) as exc_info:

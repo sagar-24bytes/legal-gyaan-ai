@@ -10,6 +10,7 @@ Sub-routers will be mounted here as they are implemented:
 """
 
 from fastapi import APIRouter
+from app.api.chat import router as chat_router
 from app.api.documents import router as documents_router
 from app.api.health import router as health_router
 
@@ -18,9 +19,8 @@ api_router = APIRouter()
 # F-04: Health Check Endpoint
 api_router.include_router(health_router, tags=["Health"])
 
-# F-05: Document Ingestion Endpoints (/documents/upload, /documents/text, /documents/url)
+# F-05/F-06: Document Ingestion, Listing & Deletion Endpoints
 api_router.include_router(documents_router)
 
-# Sub-routers for F-07 will be included here upon implementation.
-# E.g.:
-# api_router.include_router(chat_router, prefix="/chat", tags=["Chat"])
+# F-07: Document-Scoped Chat Endpoint
+api_router.include_router(chat_router)

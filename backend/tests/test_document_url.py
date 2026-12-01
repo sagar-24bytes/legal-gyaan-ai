@@ -48,6 +48,37 @@ def mock_dns_resolution(ip_str: str):
     return [(2, 1, 0, "", (ip_str, 80))]
 
 
+def make_fake_ingest(mock_result: IngestResult):
+    """Simulate canonical RAG ingest_source invoking reservation & persistence callbacks."""
+    def _fake_ingest(
+        *,
+        source_type,
+        source_input,
+        source_name=None,
+        title=None,
+        find_duplicate_fn=None,
+        persist_metadata_fn=None,
+        rollback_reservation_fn=None,
+    ):
+        if find_duplicate_fn is not None:
+            find_duplicate_fn(mock_result.content_hash)
+        if persist_metadata_fn is not None:
+            persist_metadata_fn({
+                "document_id": mock_result.document_id,
+                "content_hash": mock_result.content_hash,
+                "source_type": mock_result.source_type,
+                "source_name": mock_result.source_name,
+                "title": mock_result.title,
+                "url": mock_result.url,
+                "num_pages": mock_result.num_pages,
+                "num_chunks": mock_result.num_chunks,
+                "warnings": mock_result.warnings,
+            })
+        return mock_result
+
+    return _fake_ingest
+
+
 # ===========================================================================
 # 1-2. Valid Public URLs (HTTP and HTTPS)
 # ===========================================================================
@@ -69,19 +100,22 @@ def test_01_valid_public_http_url(test_db):
     )
 
     with patch("socket.getaddrinfo", return_value=mock_dns_resolution("93.184.216.34")), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
 
         res = ingest_url(request=req, db=test_db)
         assert res.document_id == mock_result.document_id
         assert res.source_type == "url"
         assert res.url == target_url
 
-        mock_ingest.assert_called_once_with(
-            source_type="url",
-            source_input=target_url,
-            source_name=target_url,
-            title=None,
-        )
+        mock_ingest.assert_called_once()
+        call_kwargs = mock_ingest.call_args.kwargs
+        assert call_kwargs["source_type"] == "url"
+        assert call_kwargs["source_input"] == target_url
+        assert call_kwargs["source_name"] == target_url
+        assert call_kwargs["title"] is None
+        assert callable(call_kwargs["find_duplicate_fn"])
+        assert callable(call_kwargs["persist_metadata_fn"])
+        assert callable(call_kwargs["rollback_reservation_fn"])
 
         db_doc = test_db.query(Document).filter_by(document_id=mock_result.document_id).first()
         assert db_doc is not None
@@ -106,16 +140,19 @@ def test_02_valid_public_https_url(test_db):
     )
 
     with patch("socket.getaddrinfo", return_value=mock_dns_resolution("171.67.215.200")), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result) as mock_ingest:
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)) as mock_ingest:
 
         res = ingest_url(request=req, db=test_db)
         assert res.title == "Stanford NDA Guide"
-        mock_ingest.assert_called_once_with(
-            source_type="url",
-            source_input=target_url,
-            source_name=target_url,
-            title="Stanford NDA Guide",
-        )
+        mock_ingest.assert_called_once()
+        call_kwargs = mock_ingest.call_args.kwargs
+        assert call_kwargs["source_type"] == "url"
+        assert call_kwargs["source_input"] == target_url
+        assert call_kwargs["source_name"] == target_url
+        assert call_kwargs["title"] == "Stanford NDA Guide"
+        assert callable(call_kwargs["find_duplicate_fn"])
+        assert callable(call_kwargs["persist_metadata_fn"])
+        assert callable(call_kwargs["rollback_reservation_fn"])
 
 
 # ===========================================================================
@@ -268,7 +305,7 @@ def test_12_url_database_failure_rolls_back(test_db):
     )
 
     with patch("socket.getaddrinfo", return_value=mock_dns_resolution("93.184.216.34")), \
-         patch("app.services.document_service.ingest_source", return_value=mock_result), \
+         patch("app.services.document_service.ingest_source", side_effect=make_fake_ingest(mock_result)), \
          patch.object(test_db, "commit", side_effect=RuntimeError("DB Commit Error")):
 
         with pytest.raises(AppError) as exc_info:
