@@ -14,7 +14,7 @@ from contextlib import contextmanager
 import logging
 import secrets
 import threading
-from typing import Iterator
+from typing import Any, Iterator
 
 from fastapi import Header, Request
 from fastapi.responses import JSONResponse
@@ -27,6 +27,40 @@ from app.errors import AppError, get_default_message, make_error_envelope
 
 logger = logging.getLogger("legal_gyaan_ai.security")
 
+DEFAULT_PLACEHOLDER_TOKEN = "replace-with-a-long-random-value"
+INSECURE_PLACEHOLDER_TOKENS = frozenset({
+    DEFAULT_PLACEHOLDER_TOKEN,
+    "changeme",
+    "replace-me",
+    "your-token-here",
+    "secret",
+    "default",
+    "password",
+    "insecure",
+})
+
+
+def validate_production_security(config: Any | None = None) -> None:
+    """Fail closed at startup if APP_ENV=production uses a missing or insecure ACCESS_TOKEN."""
+    cfg = config or settings
+    app_env = str(getattr(cfg, "APP_ENV", "development") or "").strip().lower()
+    if app_env != "production":
+        return
+
+    token = getattr(cfg, "ACCESS_TOKEN", None)
+    token_str = token.strip() if isinstance(token, str) else ""
+    if (
+        not token_str
+        or token_str.lower() in INSECURE_PLACEHOLDER_TOKENS
+        or len(token_str) < 8
+    ):
+        logger.error(
+            "Startup aborted: insecure or missing ACCESS_TOKEN while APP_ENV=production."
+        )
+        raise RuntimeError(
+            "Invalid configuration for APP_ENV=production: ACCESS_TOKEN must be set to a non-default secret."
+        )
+
 
 def verify_access_token(
     x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
@@ -35,6 +69,7 @@ def verify_access_token(
     expected_token = settings.ACCESS_TOKEN
     if (
         not expected_token
+        or not expected_token.strip()
         or not x_access_token
         or not secrets.compare_digest(x_access_token, expected_token)
     ):

@@ -35,7 +35,11 @@ from app.api.router import api_router
 from app.config import settings
 from app.errors import AppError, FROZEN_ERROR_CODES, get_default_message, make_error_envelope
 from app.services.db import engine, init_db
-from app.services.security import limiter, rate_limit_exceeded_handler
+from app.services.security import (
+    limiter,
+    rate_limit_exceeded_handler,
+    validate_production_security,
+)
 
 logger = logging.getLogger("legal_gyaan_ai")
 
@@ -60,6 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         )
     logger.info("Initializing Legal Gyaan AI application...")
+    validate_production_security()
     init_storage_directories()
     init_db()
     logger.info("Local storage directories verified at '%s'", settings.resolved_data_dir)
@@ -76,6 +81,8 @@ def create_app() -> FastAPI:
     Application factory for Legal Gyaan AI.
     Configures metadata, CORS, standard exception handlers, and API routers.
     """
+    validate_production_security()
+
     application = FastAPI(
         title="Legal Gyaan AI API",
         description=(
