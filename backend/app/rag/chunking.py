@@ -103,35 +103,88 @@ def _find_active_heading(
     return active_heading
 
 
+def normalize_canonical_text(text: str) -> str:
+    """
+    Normalizes text into the canonical form shared by hashing and chunking:
+    - Converts CRLF (\r\n) and CR (\r) to LF (\n).
+    - Collapses 3 or more consecutive newlines into 2 (\n\n).
+    - Strips leading and trailing whitespace.
+    """
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def canonicalize_documents(documents: list[Document]) -> tuple[str, list[dict[str, int]]]:
+    """
+    Flattens loader-produced Documents into one canonical normalized text string
+    and builds per-document page-range offsets into that canonical text.
+
+    Non-empty normalized fragments are joined with "\n\n" so word boundaries are
+    preserved and multi-Document splits (e.g. PDF pages) produce the exact same
+    canonical text as an equivalent single-Document source (e.g. TXT).
+    """
+    if not documents:
+        raise ValueError("Cannot compute content hash for an empty document list.")
+
+    parts: list[str] = []
+    page_ranges: list[dict[str, int]] = []
+    cursor = 0
+
+    for doc in documents:
+        if not isinstance(doc, Document):
+            raise TypeError(f"Expected LangChain Document, got {type(doc).__name__}.")
+        part = normalize_canonical_text(doc.page_content or "")
+        if not part:
+            continue
+        if parts:
+            cursor += 2  # len("\n\n") separator between document fragments
+        start_char = cursor
+        end_char = start_char + len(part)
+        parts.append(part)
+        cursor = end_char
+
+        page_val = doc.metadata.get("page") if isinstance(doc.metadata, dict) else None
+        if page_val is not None:
+            page_ranges.append(
+                {
+                    "start_char": start_char,
+                    "end_char": end_char,
+                    "page": int(page_val),
+                }
+            )
+
+    if not parts:
+        return "", []
+
+    return "\n\n".join(parts), page_ranges
+
+
 def chunk_documents(
     documents: list[Document],
-    document_id: str,
+    content_hash: str,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> list[Document]:
     """
-    Chunks a list of LangChain Documents using RecursiveCharacterTextSplitter.
+    Chunks loader Documents deterministically using the flattened canonical text.
 
-    Critical Guarantees:
-    - Each input Document (e.g. PDF page or TXT document) is processed independently.
-      Chunks never span across page or document boundaries.
-    - Character offset (start_index) refers to the original page/document text.
-    - Retains all original metadata and attaches document_id, chunk_id, chunk_index,
-      and section_heading.
+    Critical Guarantees (Option A):
+    - Flattens all Documents via `canonicalize_documents()` so loader boundaries
+      and PDF pagination do not alter canonical chunk boundaries or IDs.
+    - `start_index` refers to character offsets in the canonical normalized text.
     - Discards short chunks with fewer than MIN_CHUNK_CHARS (20) non-whitespace characters.
-    - Assigns deterministic, consecutive chunk IDs ({document_id}_chunk_{chunk_index:04d})
-      after filtering, ensuring no gaps in indexing across the entire document.
-
-    Args:
-        documents: List of LangChain Documents produced by source loaders.
-        document_id: Unique document identifier (e.g. 'doc_' + 32 hex chars).
-        chunk_size: Maximum character length per chunk (default 800).
-        chunk_overlap: Overlap character count between consecutive chunks (default 120).
-
-    Returns:
-        list[Document]: Filtered, indexed, and metadata-augmented chunk Documents.
+    - Assigns deterministic, consecutive canonical chunk IDs
+      ({content_hash}_chunk_{chunk_index:04d}) after filtering.
     """
+    if not content_hash or not isinstance(content_hash, str):
+        raise ValueError("A valid non-empty content_hash string is required.")
+
     if not documents:
+        return []
+
+    canonical_text, _ = canonicalize_documents(documents)
+    if not canonical_text:
         return []
 
     splitter = RecursiveCharacterTextSplitter(
@@ -141,32 +194,24 @@ def chunk_documents(
         add_start_index=True,
     )
 
+    headings = _extract_headings_with_positions(canonical_text)
+    raw_chunks = splitter.split_documents([Document(page_content=canonical_text, metadata={})])
+
     filtered_chunks: list[Document] = []
+    for chunk in raw_chunks:
+        non_ws_count = len(re.sub(r"\s+", "", chunk.page_content))
+        if non_ws_count < MIN_CHUNK_CHARS:
+            continue
 
-    # 1. Process each input Document independently to preserve page boundaries
-    for doc in documents:
-        headings = _extract_headings_with_positions(doc.page_content)
-        page_chunks = splitter.split_documents([doc])
+        start_idx = chunk.metadata.get("start_index", 0)
+        heading = _find_active_heading(headings, start_idx)
+        chunk.metadata["section_heading"] = heading
+        filtered_chunks.append(chunk)
 
-        for chunk in page_chunks:
-            # 2. Minimum chunk length check: count non-whitespace characters
-            non_ws_count = len(re.sub(r"\s+", "", chunk.page_content))
-            if non_ws_count < MIN_CHUNK_CHARS:
-                continue
-
-            # 3. Associate section heading from the source document
-            start_idx = chunk.metadata.get("start_index", 0)
-            heading = _find_active_heading(headings, start_idx)
-            chunk.metadata["section_heading"] = heading
-
-            filtered_chunks.append(chunk)
-
-    # 4. Assign sequential chunk_index and stable chunk_id across the entire document
     final_chunks: list[Document] = []
     for chunk_index, chunk in enumerate(filtered_chunks):
-        chunk.metadata["document_id"] = document_id
         chunk.metadata["chunk_index"] = chunk_index
-        chunk.metadata["chunk_id"] = f"{document_id}_chunk_{chunk_index:04d}"
+        chunk.metadata["chunk_id"] = f"{content_hash}_chunk_{chunk_index:04d}"
         final_chunks.append(chunk)
 
     return final_chunks

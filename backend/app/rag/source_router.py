@@ -12,7 +12,7 @@ from app.errors import AppError
 from app.schemas.contracts import IngestResult, SourceType
 
 try:
-    from .ingestion import ingest_documents
+    from .ingestion import DuplicateReservation, ingest_documents
     from .loaders import (
         load_image_file,
         load_pdf_file,
@@ -21,7 +21,7 @@ try:
         load_url,
     )
 except ImportError:
-    from ingestion import ingest_documents
+    from ingestion import DuplicateReservation, ingest_documents
     from loaders import (
         load_image_file,
         load_pdf_file,
@@ -38,8 +38,9 @@ def ingest_source(
     source_input: str,
     source_name: str | None = None,
     title: str | None = None,
-    find_duplicate_fn: Callable[[str], str | None] | None = None,
+    find_duplicate_fn: Callable[[str], DuplicateReservation | dict[str, Any] | None] | None = None,
     persist_metadata_fn: Callable[[dict[str, Any]], None] | None = None,
+    rollback_reservation_fn: Callable[[], None] | None = None,
 ) -> IngestResult:
     """
     Routes a source input to its corresponding loader, runs the common ingestion
@@ -72,7 +73,7 @@ def ingest_source(
         first_meta = (documents[0].metadata or {}) if documents else {}
         resolved_url = first_meta.get("url") or source_input
 
-    # 3. Run common ingestion pipeline (hashing, duplicate check, chunking, indexing)
+    # 3. Run common ingestion pipeline (hashing, reservation check, chunking, indexing)
     outcome = ingest_documents(
         documents=documents,
         source_type=source_type,
@@ -82,6 +83,7 @@ def ingest_source(
         warnings=warnings,
         find_duplicate_fn=find_duplicate_fn,
         persist_metadata_fn=persist_metadata_fn,
+        rollback_reservation_fn=rollback_reservation_fn,
     )
 
     # 4. Convert IngestionOutcome into the canonical IngestResult contract

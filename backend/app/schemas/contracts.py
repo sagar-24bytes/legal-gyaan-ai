@@ -43,18 +43,19 @@ class RetrievedChunk(BaseModel):
     """Single evidence chunk retrieved from ChromaDB for a given query."""
     chunk_id: str
     document_id: str = Field(
-        ...,
-        pattern=r"^doc_[0-9a-fA-F]{32}$",
-        description="Parent document ID in format 'doc_' followed by 32 hex characters",
+        default="",
+        pattern=r"^(?:|doc_[0-9a-fA-F]{32})$",
+        description="Parent document ID in format 'doc_' followed by 32 hex characters, or '' for canonical chunks",
     )
     text: str
-    source_type: SourceType
-    source_name: str
+    source_type: SourceType | None = None
+    source_name: str | None = None
     page: int | None = None
     url: str | None = None
     title: str | None = None
     section_heading: str | None = None
     chunk_index: int
+    start_index: int | None = None
     score: float | None = Field(
         default=None,
         ge=-1.0,

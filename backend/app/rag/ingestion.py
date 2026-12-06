@@ -1,9 +1,9 @@
 """
-Common RAG Ingestion Pipeline & Duplicate Detection (Task S-07)
+Common RAG Ingestion Pipeline & Reservation-Based Canonical Deduplication (Tasks S-07 & S-18)
 
-Accepts pre-loaded LangChain Documents from source-specific loaders (TXT, pasted text, PDF, etc.),
-computes deterministic SHA-256 content hashes, detects duplicates, chunks documents,
-and indexes them into ChromaDB with safe rollback on failure.
+Accepts pre-loaded LangChain Documents from source-specific loaders, computes deterministic
+SHA-256 content hashes, coordinates canonical vector indexing in ChromaDB (keyed by content_hash)
+with external reservation callbacks, and creates a unique document_id per ingestion event.
 Owned by: Sagar (Complete RAG Pipeline).
 """
 
@@ -11,34 +11,50 @@ from dataclasses import dataclass, field
 import hashlib
 import logging
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 import uuid
 
 from langchain_core.documents import Document
 
 try:
-    from .chunking import chunk_documents
+    from .chunking import canonicalize_documents, chunk_documents
     from .pdf_loader import _raise_app_error
     from .vectorstore import (
-        add_document_chunks,
-        delete_document_index,
-        get_document_chunk_count,
-        get_vector_store,
+        add_chunks_for_hash,
+        delete_hash_index,
+        hash_index_exists,
+        verify_hash_index,
     )
 except ImportError:
-    from chunking import chunk_documents
+    from chunking import canonicalize_documents, chunk_documents
     from pdf_loader import _raise_app_error
     from vectorstore import (
-        add_document_chunks,
-        delete_document_index,
-        get_document_chunk_count,
-        get_vector_store,
+        add_chunks_for_hash,
+        delete_hash_index,
+        hash_index_exists,
+        verify_hash_index,
     )
 
 logger = logging.getLogger(__name__)
 
 # Unambiguous separator used when combining multi-document content for hashing
 _HASH_DOC_SEPARATOR = "\n\n\x00\n\n"
+
+ReservationStatus = Literal["NEW", "READY", "DELETING", "FAILED"]
+_VALID_RESERVATION_STATUSES: tuple[str, ...] = ("NEW", "READY", "DELETING", "FAILED")
+
+
+@dataclass(frozen=True)
+class DuplicateReservation:
+    """
+    Structured reservation/index state returned by `find_duplicate_fn(content_hash)`.
+    Keeps the RAG package decoupled from SQLAlchemy and SQLite internals.
+    """
+
+    reservation_status: ReservationStatus
+    content_ready: bool = False
+    canonical_document_id: str | None = None
+    canonical_chunk_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,37 +77,18 @@ class IngestionOutcome:
     is_duplicate: bool
     duplicate_of: str | None = None
     warnings: list[str] = field(default_factory=list)
-
-
-def _normalize_for_hash(text: str) -> str:
-    """Normalizes line endings and outer whitespace deterministically for hashing."""
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    page_ranges: list[dict[str, int]] = field(default_factory=list)
 
 
 def compute_content_hash(documents: list[Document]) -> str:
     """
-    Computes a deterministic SHA-256 hexadecimal hash over normalized Document content.
-
-    For multi-document inputs (such as multi-page PDFs), documents are processed in
-    their original order and joined with an unambiguous separator so page boundaries
-    cannot collide. Timestamps and random IDs are never included.
+    Computes a deterministic SHA-256 hexadecimal hash over the flattened
+    canonical text produced by `canonicalize_documents(documents)`.
     """
-    if not documents:
-        raise ValueError("Cannot compute content hash for an empty document list.")
-
-    normalized_parts: list[str] = []
-    for doc in documents:
-        if not isinstance(doc, Document):
-            raise TypeError(f"Expected LangChain Document, got {type(doc).__name__}.")
-        part = _normalize_for_hash(doc.page_content or "")
-        if part:
-            normalized_parts.append(part)
-
-    if not normalized_parts:
+    canonical_text, _ = canonicalize_documents(documents)
+    if not canonical_text:
         raise ValueError("Document content is empty or whitespace-only.")
-
-    combined = _HASH_DOC_SEPARATOR.join(normalized_parts)
-    return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_text.encode("utf-8")).hexdigest()
 
 
 def generate_document_id() -> str:
@@ -102,33 +99,60 @@ def generate_document_id() -> str:
     return f"doc_{uuid.uuid4().hex}"
 
 
-def find_duplicate_by_hash(
-    content_hash: str,
-    find_duplicate_fn: Callable[[str], str | None] | None = None,
-    persist_directory: str | Path | None = None,
-) -> str | None:
-    """
-    Checks whether a document with the given SHA-256 content_hash is already registered.
+def _coerce_reservation(raw: DuplicateReservation | dict[str, Any] | None) -> DuplicateReservation:
+    """Validates and normalizes the reservation result from `find_duplicate_fn`."""
+    if raw is None:
+        return DuplicateReservation(reservation_status="NEW", content_ready=False)
 
-    If `find_duplicate_fn` is provided (the integration hook for Ojasvi's SQLite
-    document metadata database), it is used as the primary lookup.
-    Otherwise, performs a read-only metadata lookup against the persistent ChromaDB
-    collection for chunks carrying `content_hash`.
-    """
-    if not content_hash:
-        return None
+    if isinstance(raw, DuplicateReservation):
+        res = raw
+    elif isinstance(raw, dict):
+        res = DuplicateReservation(
+            reservation_status=raw["reservation_status"],
+            content_ready=bool(raw.get("content_ready", False)),
+            canonical_document_id=raw.get("canonical_document_id"),
+            canonical_chunk_count=raw.get("canonical_chunk_count"),
+        )
+    else:
+        raise TypeError(
+            f"find_duplicate_fn must return DuplicateReservation, dict, or None; got {type(raw).__name__}."
+        )
 
-    if find_duplicate_fn is not None:
-        return find_duplicate_fn(content_hash)
+    if res.reservation_status not in _VALID_RESERVATION_STATUSES:
+        raise ValueError(
+            f"Invalid reservation_status '{res.reservation_status}'. "
+            f"Expected one of {_VALID_RESERVATION_STATUSES}."
+        )
+    return res
 
-    store = get_vector_store(persist_directory)
-    res = store.get(where={"content_hash": content_hash}, limit=1)
-    metadatas = res.get("metadatas") or []
-    if metadatas and isinstance(metadatas[0], dict):
-        existing_doc_id = metadatas[0].get("document_id")
-        if existing_doc_id:
-            return str(existing_doc_id)
-    return None
+
+def _safe_rollback_reservation(
+    rollback_reservation_fn: Callable[[], None] | None,
+    document_id: str,
+) -> None:
+    """Invokes `rollback_reservation_fn` safely, logging any cleanup error."""
+    if rollback_reservation_fn is None:
+        return
+    try:
+        rollback_reservation_fn()
+    except Exception as rollback_err:
+        logger.error(
+            "Reservation rollback callback failed for document_id '%s': %s",
+            document_id,
+            rollback_err,
+        )
+
+
+def _safe_delete_hash_index(content_hash: str, persist_directory: str | Path | None) -> None:
+    """Deletes vectors for `content_hash` safely, logging any cleanup error."""
+    try:
+        delete_hash_index(content_hash, persist_directory=persist_directory)
+    except Exception as cleanup_err:
+        logger.error(
+            "Vector rollback failed for content_hash '%s': %s",
+            content_hash,
+            cleanup_err,
+        )
 
 
 def _prepare_documents(
@@ -168,23 +192,29 @@ def ingest_documents(
     title: str | None = None,
     url: str | None = None,
     warnings: list[str] | None = None,
-    find_duplicate_fn: Callable[[str], str | None] | None = None,
+    find_duplicate_fn: Callable[[str], DuplicateReservation | dict[str, Any] | None] | None = None,
     persist_metadata_fn: Callable[[dict[str, Any]], None] | None = None,
+    rollback_reservation_fn: Callable[[], None] | None = None,
     persist_directory: str | Path | None = None,
 ) -> IngestionOutcome:
     """
-    Common RAG ingestion pipeline for pre-loaded LangChain Documents.
+    Reservation-based common RAG ingestion pipeline for pre-loaded LangChain Documents.
 
-    Steps:
-    1. Validate usable non-empty Documents.
-    2. Compute deterministic SHA-256 content_hash.
-    3. Check for duplicate content; if found, return existing document_id without re-indexing.
-    4. Generate a single unique document_id for the new document.
-    5. Chunk documents using S-04 `chunk_documents()`.
-    6. Index chunks in ChromaDB using S-05 `add_document_chunks()`.
-    7. Optionally persist document metadata via `persist_metadata_fn`; if metadata persistence
-       fails, roll back indexed vectors with `delete_document_index(document_id)` and re-raise.
+    Callback contract:
+    - Either provide ALL THREE of (`find_duplicate_fn`, `persist_metadata_fn`,
+      `rollback_reservation_fn`) for DB-coordinated reservation ingestion, OR provide
+      NONE for standalone canonical ChromaDB-only ingestion (not concurrency-safe).
+    - Partial callback configurations raise ValueError immediately.
     """
+    callbacks = (find_duplicate_fn, persist_metadata_fn, rollback_reservation_fn)
+    provided_count = sum(cb is not None for cb in callbacks)
+    if provided_count not in (0, 3):
+        raise ValueError(
+            "Partial reservation callback configuration is not allowed. "
+            "Provide all three of find_duplicate_fn, persist_metadata_fn, and "
+            "rollback_reservation_fn, or omit all three."
+        )
+
     if not documents:
         raise ValueError("No documents provided for ingestion.")
 
@@ -202,8 +232,11 @@ def ingest_documents(
     resolved_url = url if url is not None else first_meta.get("url")
     resolved_warnings = list(warnings or [])
 
-    # 1 & 2. Compute deterministic SHA-256 content hash (validates non-empty content)
-    content_hash = compute_content_hash(documents)
+    # 1. Compute deterministic SHA-256 content hash & canonical page ranges
+    canonical_text, page_ranges = canonicalize_documents(documents)
+    if not canonical_text:
+        raise ValueError("Document content is empty or whitespace-only.")
+    content_hash = hashlib.sha256(canonical_text.encode("utf-8")).hexdigest()
 
     # Determine page count (only meaningful when pages exist, e.g. PDFs; otherwise 1)
     pages = {
@@ -213,41 +246,36 @@ def ingest_documents(
     }
     num_pages = len(pages) if pages else 1
 
-    # 3. Duplicate detection before chunking or indexing
-    existing_doc_id = find_duplicate_by_hash(
-        content_hash,
-        find_duplicate_fn=find_duplicate_fn,
-        persist_directory=persist_directory,
-    )
-    if existing_doc_id is not None:
-        existing_chunk_count = get_document_chunk_count(
-            existing_doc_id,
-            persist_directory=persist_directory,
-        )
-        if existing_chunk_count < 1:
-            _raise_app_error(
-                "INTERNAL_ERROR",
-                f"Duplicate document '{existing_doc_id}' was detected, but no indexed chunks exist in the vector store.",
-            )
-        return IngestionOutcome(
-            success=True,
-            document_id=existing_doc_id,
-            content_hash=content_hash,
-            source_type=source_type,
-            source_name=resolved_source_name,
-            title=resolved_title,
-            url=resolved_url,
-            num_pages=num_pages,
-            num_chunks=existing_chunk_count,
-            is_duplicate=True,
-            duplicate_of=existing_doc_id,
-            warnings=resolved_warnings,
-        )
-
-    # 4. Generate one document_id for the entire new document
+    # 2. Generate a fresh, unique document_id for THIS ingestion event
     document_id = generate_document_id()
 
-    # 5. Prepare metadata and run S-04 chunking
+    # 3. Determine reservation state
+    if find_duplicate_fn is not None:
+        reservation = _coerce_reservation(find_duplicate_fn(content_hash))
+    else:
+        # Standalone canonical fallback (no DB reservation, not concurrency-safe)
+        if hash_index_exists(content_hash, persist_directory=persist_directory):
+            reservation = DuplicateReservation(reservation_status="READY", content_ready=True)
+        else:
+            reservation = DuplicateReservation(reservation_status="NEW", content_ready=False)
+
+    status = reservation.reservation_status
+
+    # Case C: DELETING — reject without creating vectors or persisting metadata
+    if status == "DELETING":
+        _raise_app_error(
+            "BUSY",
+            "Canonical content is currently being deleted. Please retry shortly.",
+        )
+
+    # Case D: FAILED — never treat incomplete prior index as READY or guess recovery ownership
+    if status == "FAILED":
+        _raise_app_error(
+            "INTERNAL_ERROR",
+            "Prior canonical indexing for this content failed; cannot verify or reuse incomplete index.",
+        )
+
+    # Prepare and chunk documents deterministically using content_hash
     prepared_docs = _prepare_documents(
         documents=documents,
         source_type=source_type,
@@ -255,49 +283,94 @@ def ingest_documents(
         title=resolved_title,
         url=resolved_url,
     )
-    chunks = chunk_documents(prepared_docs, document_id=document_id)
+    chunks = chunk_documents(prepared_docs, content_hash=content_hash)
     if not chunks:
+        if status == "NEW":
+            _safe_rollback_reservation(rollback_reservation_fn, document_id)
         raise ValueError(
             f"Chunking produced 0 usable chunks for document '{resolved_source_name}'."
         )
 
-    # 6. Index chunks in ChromaDB (add_document_chunks rolls back on Chroma failure)
-    num_chunks = add_document_chunks(
-        document_id=document_id,
-        chunks=chunks,
-        content_hash=content_hash,
-        persist_directory=persist_directory,
-    )
+    expected_ids = [c.metadata["chunk_id"] for c in chunks]
+    num_chunks = len(chunks)
 
-    # 7. Coordinate with application metadata database if persistence hook is provided
-    if persist_metadata_fn is not None:
-        metadata_record = {
-            "document_id": document_id,
-            "content_hash": content_hash,
-            "source_type": source_type,
-            "source_name": resolved_source_name,
-            "title": resolved_title,
-            "url": resolved_url,
-            "num_pages": num_pages,
-            "num_chunks": num_chunks,
-        }
-        try:
-            persist_metadata_fn(metadata_record)
-        except Exception as db_exc:
-            logger.error(
-                "Metadata persistence failed for document_id '%s': %s. Rolling back vectors...",
-                document_id,
-                db_exc,
+    metadata_record = {
+        "document_id": document_id,
+        "content_hash": content_hash,
+        "source_type": source_type,
+        "source_name": resolved_source_name,
+        "title": resolved_title,
+        "url": resolved_url,
+        "num_pages": num_pages,
+        "num_chunks": num_chunks,
+        "page_ranges": page_ranges,
+    }
+
+    # Case A: READY — verify complete expected ID set, reuse canonical vectors, persist new document metadata
+    if status == "READY":
+        if not verify_hash_index(
+            content_hash,
+            expected_chunk_ids=expected_ids,
+            persist_directory=persist_directory,
+        ):
+            _safe_rollback_reservation(rollback_reservation_fn, document_id)
+            _raise_app_error(
+                "INTERNAL_ERROR",
+                f"Canonical vector index for content_hash '{content_hash}' failed completeness verification.",
             )
+
+        if persist_metadata_fn is not None:
             try:
-                delete_document_index(document_id, persist_directory=persist_directory)
-            except Exception as cleanup_exc:
-                logger.error(
-                    "Vector rollback failed for document_id '%s': %s",
-                    document_id,
-                    cleanup_exc,
-                )
-            raise
+                persist_metadata_fn(metadata_record)
+            except Exception:
+                # CRITICAL: Never delete existing READY canonical vectors on metadata failure
+                _safe_rollback_reservation(rollback_reservation_fn, document_id)
+                raise
+
+        return IngestionOutcome(
+            success=True,
+            document_id=document_id,
+            content_hash=content_hash,
+            source_type=source_type,
+            source_name=resolved_source_name,
+            title=resolved_title,
+            url=resolved_url,
+            num_pages=num_pages,
+            num_chunks=num_chunks,
+            is_duplicate=True,
+            duplicate_of=reservation.canonical_document_id,
+            warnings=resolved_warnings,
+            page_ranges=page_ranges,
+        )
+
+    # Case B: NEW — index canonical chunks, verify full expected ID set, persist metadata
+    try:
+        indexed_count = add_chunks_for_hash(
+            content_hash=content_hash,
+            chunks=chunks,
+            persist_directory=persist_directory,
+        )
+    except Exception:
+        _safe_rollback_reservation(rollback_reservation_fn, document_id)
+        raise
+
+    try:
+        if not verify_hash_index(
+            content_hash,
+            expected_chunk_ids=expected_ids,
+            persist_directory=persist_directory,
+        ):
+            _raise_app_error(
+                "INTERNAL_ERROR",
+                f"Canonical index verification failed after indexing content_hash '{content_hash}'.",
+            )
+
+        if persist_metadata_fn is not None:
+            persist_metadata_fn(metadata_record)
+    except Exception:
+        _safe_delete_hash_index(content_hash, persist_directory)
+        _safe_rollback_reservation(rollback_reservation_fn, document_id)
+        raise
 
     return IngestionOutcome(
         success=True,
@@ -308,8 +381,9 @@ def ingest_documents(
         title=resolved_title,
         url=resolved_url,
         num_pages=num_pages,
-        num_chunks=num_chunks,
+        num_chunks=indexed_count,
         is_duplicate=False,
         duplicate_of=None,
         warnings=resolved_warnings,
+        page_ranges=page_ranges,
     )

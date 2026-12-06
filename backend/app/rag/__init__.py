@@ -6,12 +6,19 @@ Owned by: Sagar (Ingestion and Retrieval).
 """
 
 from .source_router import ingest_source
-from .vectorstore import delete_document_index, document_exists
+from .vectorstore import (
+    delete_hash_index,
+    get_hash_chunk_count,
+    hash_index_exists,
+    verify_hash_index,
+)
 from .retrieval import retrieve_chunks
 
 __all__ = [
     "ingest_source",
-    "delete_document_index",
-    "document_exists",
+    "delete_hash_index",
+    "get_hash_chunk_count",
+    "hash_index_exists",
+    "verify_hash_index",
     "retrieve_chunks",
 ]

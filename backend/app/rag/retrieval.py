@@ -1,8 +1,8 @@
 """
-Retrieval Module (Task S-06)
+Retrieval Module (Tasks S-06 & S-19)
 
-Retrieves relevant legal evidence chunks from ChromaDB for a given question and document,
-strictly filtered by document_id.
+Retrieves relevant legal evidence chunks from ChromaDB for a given question and
+canonical content_hash, without relying on document-specific metadata.
 Owned by: Sagar (Complete RAG Pipeline).
 """
 
@@ -13,9 +13,9 @@ from typing import Any
 from app.schemas.contracts import RetrievedChunk
 
 try:
-    from .vectorstore import document_exists, get_vector_store
+    from .vectorstore import get_vector_store, hash_index_exists
 except ImportError:
-    from vectorstore import document_exists, get_vector_store
+    from vectorstore import get_vector_store, hash_index_exists
 
 DEFAULT_MAX_QUESTION_CHARS = 1000
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -82,10 +82,14 @@ def _restore_nullable_page(value: Any) -> int | None:
 
 
 def _to_retrieved_chunk(doc: Any, distance: float) -> RetrievedChunk:
-    """Converts a LangChain Document and Chroma cosine distance into a RetrievedChunk."""
+    """
+    Converts a canonical LangChain Document and Chroma cosine distance into a RetrievedChunk.
+    Sets document_id='' and leaves document-specific source metadata (source_type, source_name,
+    url, title) as None so the API/service layer can project the selected document's metadata.
+    """
     meta = doc.metadata or {}
 
-    required_keys = ("chunk_id", "document_id", "source_type", "source_name", "chunk_index")
+    required_keys = ("chunk_id", "chunk_index")
     for key in required_keys:
         if key not in meta or meta[key] is None or meta[key] == "":
             raise ValueError(f"Retrieved Chroma chunk is missing required metadata field '{key}'.")
@@ -93,29 +97,37 @@ def _to_retrieved_chunk(doc: Any, distance: float) -> RetrievedChunk:
     # Chroma returns cosine distance (0 = identical, 2 = opposite); convert to cosine similarity [-1, 1]
     cosine_similarity = max(-1.0, min(1.0, 1.0 - float(distance)))
 
+    raw_start_index = meta.get("start_index")
+    start_index = (
+        int(raw_start_index)
+        if raw_start_index is not None and raw_start_index != ""
+        else None
+    )
+
     return RetrievedChunk(
         chunk_id=str(meta["chunk_id"]),
-        document_id=str(meta["document_id"]),
+        document_id="",
         text=doc.page_content,
-        source_type=meta["source_type"],
-        source_name=str(meta["source_name"]),
-        page=_restore_nullable_page(meta.get("page")),
-        url=_restore_nullable_str(meta.get("url")),
-        title=_restore_nullable_str(meta.get("title")),
+        source_type=None,
+        source_name=None,
+        page=None,
+        url=None,
+        title=None,
         section_heading=_restore_nullable_str(meta.get("section_heading")),
         chunk_index=int(meta["chunk_index"]),
+        start_index=start_index,
         score=cosine_similarity,
     )
 
 
 def retrieve_chunks(
-    document_id: str,
+    content_hash: str,
     question: str,
     top_k: int = 5,
 ) -> list[RetrievedChunk]:
     """
-    Retrieves the top_k most relevant chunks for a question from ChromaDB,
-    strictly filtered by document_id.
+    Retrieves the top_k most relevant canonical chunks for a question from ChromaDB,
+    strictly filtered by content_hash.
     """
     # 1. Validate question
     if not isinstance(question, str):
@@ -136,19 +148,19 @@ def retrieve_chunks(
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
         raise ValueError(f"top_k must be a positive integer, got {top_k!r}.")
 
-    # 3. Confirm document exists before searching
-    if not document_id or not isinstance(document_id, str) or not document_exists(document_id):
+    # 3. Confirm canonical index exists before searching
+    if not content_hash or not isinstance(content_hash, str) or not hash_index_exists(content_hash):
         _raise_app_error(
             "DOCUMENT_NOT_FOUND",
-            f"Document '{document_id}' does not exist in the vector store.",
+            f"Canonical index for content_hash '{content_hash}' does not exist in the vector store.",
         )
 
-    # 4. Perform document-filtered similarity search in ChromaDB
+    # 4. Perform content_hash-filtered similarity search in ChromaDB
     store = get_vector_store()
     results = store.similarity_search_with_score(
         cleaned_question,
         k=top_k,
-        filter={"document_id": document_id},
+        filter={"content_hash": content_hash},
     )
 
     if not results:

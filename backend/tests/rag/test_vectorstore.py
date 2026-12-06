@@ -1,15 +1,15 @@
 """
-Focused Tests for Embeddings and ChromaDB Integration (Task S-05)
+Focused Tests for Embeddings and Canonical ChromaDB Vectorstore (Tasks S-05, S-17, S-19, S-20)
 
 Verifies:
 1. Embedding factory returns the same cached instance on CPU.
 2. ChromaDB configuration (persistence directory, collection name, cosine distance).
-3. Document chunk indexing with stable chunk IDs and scalar metadata conversion.
+3. Canonical chunk indexing with deterministic `{content_hash}_chunk_{index:04d}` IDs and scalar metadata conversion.
 4. Re-opening persistent ChromaDB and data persistence across instances.
-5. document_exists() for existing and non-existent documents.
-6. delete_document_index() selective deletion (deletes target doc, preserves others).
-7. Automated rollback on failed indexing (cleans partial records and re-raises).
-8. Input validation and non-scalar metadata rejection.
+5. Automated rollback on failed canonical indexing (cleans partial records and re-raises).
+6. Input validation and non-scalar metadata rejection.
+7. Canonical metadata exclusion of `document_id`, `source_type`, and `source_name`.
+8. `verify_hash_index()` complete-ID-set verification and `delete_hash_index()` scoped idempotent deletion.
 """
 
 import os
@@ -35,11 +35,13 @@ from langchain_core.documents import Document
 from embeddings import get_embeddings
 from vectorstore import (
     DEFAULT_COLLECTION_NAME,
-    add_document_chunks,
-    delete_document_index,
-    document_exists,
+    add_chunks_for_hash,
+    delete_hash_index,
+    get_hash_chunk_count,
     get_vector_store,
+    hash_index_exists,
     reset_vector_stores,
+    verify_hash_index,
 )
 
 
@@ -75,19 +77,15 @@ def test_chroma_collection_and_persistence_config():
 
 
 def test_add_chunks_preserves_stable_ids_and_converts_metadata():
-    """Test 3 & 4: Chunks are indexed with stable IDs, metadata is converted to scalars, and content_hash attached."""
-    doc_id = "doc_00000000000000000000000000000001"
+    """Tests 3 & 4: Canonical chunks are indexed with deterministic IDs and nullable metadata is converted to scalars."""
     content_hash = "a" * 64
 
     chunk_0 = Document(
         page_content="Preliminary recital of the agreement.",
         metadata={
-            "document_id": doc_id,
-            "chunk_id": f"{doc_id}_chunk_0000",
+            "chunk_id": f"{content_hash}_chunk_0000",
             "chunk_index": 0,
             "start_index": 0,
-            "source_type": "txt",
-            "source_name": "contract.txt",
             "page": None,
             "url": None,
             "title": "Contract Title",
@@ -97,12 +95,9 @@ def test_add_chunks_preserves_stable_ids_and_converts_metadata():
     chunk_1 = Document(
         page_content="Section 1: The parties hereby agree to terms.",
         metadata={
-            "document_id": doc_id,
-            "chunk_id": f"{doc_id}_chunk_0001",
+            "chunk_id": f"{content_hash}_chunk_0001",
             "chunk_index": 1,
             "start_index": 45,
-            "source_type": "txt",
-            "source_name": "contract.txt",
             "page": None,
             "url": None,
             "title": "Contract Title",
@@ -111,10 +106,9 @@ def test_add_chunks_preserves_stable_ids_and_converts_metadata():
     )
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        count = add_document_chunks(
-            document_id=doc_id,
-            chunks=[chunk_0, chunk_1],
+        count = add_chunks_for_hash(
             content_hash=content_hash,
+            chunks=[chunk_0, chunk_1],
             persist_directory=tmp_dir,
         )
         assert count == 2
@@ -125,35 +119,29 @@ def test_add_chunks_preserves_stable_ids_and_converts_metadata():
 
         # Verify records in ChromaDB
         store = get_vector_store(tmp_dir)
-        res = store.get(ids=[f"{doc_id}_chunk_0000", f"{doc_id}_chunk_0001"])
+        res = store.get(ids=[f"{content_hash}_chunk_0000", f"{content_hash}_chunk_0001"])
         assert len(res["ids"]) == 2
 
-        # Check metadata scalar conversions
-        meta_0 = res["metadatas"][0] if res["ids"][0] == f"{doc_id}_chunk_0000" else res["metadatas"][1]
-        assert meta_0["document_id"] == doc_id
-        assert meta_0["chunk_id"] == f"{doc_id}_chunk_0000"
-        assert meta_0["page"] == -1  # None converted to -1
-        assert meta_0["url"] == ""   # None converted to ""
+        # Check metadata scalar conversions and exclusion of source-specific fields
+        meta_0 = res["metadatas"][0] if res["ids"][0] == f"{content_hash}_chunk_0000" else res["metadatas"][1]
+        assert meta_0["chunk_id"] == f"{content_hash}_chunk_0000"
         assert meta_0["section_heading"] == ""  # None converted to ""
-        assert meta_0["title"] == "Contract Title"
         assert meta_0["content_hash"] == content_hash
-        assert meta_0["source_type"] == "txt"
+        assert "page" not in meta_0
+        assert "url" not in meta_0
+        assert "title" not in meta_0
 
 
 def test_persistence_across_reopening():
-    """Test 5: Records remain present and accessible after reopening from persistent directory."""
-    doc_id = "doc_00000000000000000000000000000002"
+    """Test 4: Canonical records remain present and accessible after reopening from persistent directory."""
     content_hash = "b" * 64
 
     chunk = Document(
         page_content="Tenancy clause terms.",
         metadata={
-            "document_id": doc_id,
-            "chunk_id": f"{doc_id}_chunk_0000",
+            "chunk_id": f"{content_hash}_chunk_0000",
             "chunk_index": 0,
             "start_index": 0,
-            "source_type": "txt",
-            "source_name": "lease.txt",
             "page": 1,
             "url": "",
             "title": "Lease",
@@ -162,123 +150,45 @@ def test_persistence_across_reopening():
     )
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        # Step 1: Write to ChromaDB
-        add_document_chunks(doc_id, [chunk], content_hash, persist_directory=tmp_dir)
-        assert document_exists(doc_id, persist_directory=tmp_dir) is True
+        add_chunks_for_hash(content_hash, [chunk], persist_directory=tmp_dir)
+        assert hash_index_exists(content_hash, persist_directory=tmp_dir) is True
 
-        # Step 2: Force reopening by clearing internal store cache
         reopened_store = get_vector_store(tmp_dir, reset_cache=True)
-        res = reopened_store.get(where={"document_id": doc_id})
+        res = reopened_store.get(where={"content_hash": content_hash})
 
         assert len(res["ids"]) == 1
-        assert res["ids"][0] == f"{doc_id}_chunk_0000"
-        assert res["metadatas"][0]["page"] == 1
+        assert res["ids"][0] == f"{content_hash}_chunk_0000"
+        assert "page" not in res["metadatas"][0]
         assert res["metadatas"][0]["content_hash"] == content_hash
 
 
-def test_document_exists():
-    """Test 6: document_exists correctly returns True for indexed docs and False for missing docs."""
-    doc_id = "doc_00000000000000000000000000000003"
-    content_hash = "c" * 64
-
-    chunk = Document(
-        page_content="Arbitration clause.",
-        metadata={
-            "document_id": doc_id,
-            "chunk_id": f"{doc_id}_chunk_0000",
-            "chunk_index": 0,
-            "start_index": 0,
-            "source_type": "txt",
-            "source_name": "arbitration.txt",
-        },
-    )
-
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        assert document_exists(doc_id, persist_directory=tmp_dir) is False
-        assert document_exists("non_existent_doc", persist_directory=tmp_dir) is False
-        assert document_exists("", persist_directory=tmp_dir) is False
-
-        add_document_chunks(doc_id, [chunk], content_hash, persist_directory=tmp_dir)
-
-        assert document_exists(doc_id, persist_directory=tmp_dir) is True
-        assert document_exists("other_doc", persist_directory=tmp_dir) is False
-
-
-def test_selective_document_deletion():
-    """Test 7: delete_document_index removes only target document chunks and preserves others."""
-    doc_A = "doc_0000000000000000000000000000000A"
-    doc_B = "doc_0000000000000000000000000000000B"
-
-    chunk_A1 = Document(
-        page_content="Doc A chunk 1",
-        metadata={"document_id": doc_A, "chunk_id": f"{doc_A}_chunk_0000", "source_type": "txt"},
-    )
-    chunk_A2 = Document(
-        page_content="Doc A chunk 2",
-        metadata={"document_id": doc_A, "chunk_id": f"{doc_A}_chunk_0001", "source_type": "txt"},
-    )
-    chunk_B1 = Document(
-        page_content="Doc B chunk 1",
-        metadata={"document_id": doc_B, "chunk_id": f"{doc_B}_chunk_0000", "source_type": "txt"},
-    )
-
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        add_document_chunks(doc_A, [chunk_A1, chunk_A2], "hash_A", persist_directory=tmp_dir)
-        add_document_chunks(doc_B, [chunk_B1], "hash_B", persist_directory=tmp_dir)
-
-        assert document_exists(doc_A, persist_directory=tmp_dir) is True
-        assert document_exists(doc_B, persist_directory=tmp_dir) is True
-
-        # Delete only Doc A
-        deleted_count = delete_document_index(doc_A, persist_directory=tmp_dir)
-        assert deleted_count == 2
-
-        # Verify Doc A is completely gone
-        assert document_exists(doc_A, persist_directory=tmp_dir) is False
-        store = get_vector_store(tmp_dir)
-        res_A = store.get(where={"document_id": doc_A})
-        assert len(res_A["ids"]) == 0
-
-        # Verify Doc B is intact
-        assert document_exists(doc_B, persist_directory=tmp_dir) is True
-        res_B = store.get(where={"document_id": doc_B})
-        assert len(res_B["ids"]) == 1
-        assert res_B["ids"][0] == f"{doc_B}_chunk_0000"
-
-        # Deleting non-existent document returns 0
-        assert delete_document_index("missing_doc", persist_directory=tmp_dir) == 0
-
-
 def test_failed_indexing_rollback():
-    """Test 8: Automatic rollback cleans up all chunks for document_id if indexing fails."""
-    doc_existing = "doc_000000000000000000000000000000EE"
-    doc_failing = "doc_000000000000000000000000000000FF"
+    """Test 5: Automatic rollback cleans up all chunks for content_hash if canonical indexing fails."""
+    hash_existing = "e" * 64
+    hash_failing = "f" * 64
 
     chunk_existing = Document(
         page_content="Existing valid document.",
-        metadata={"document_id": doc_existing, "chunk_id": f"{doc_existing}_chunk_0000", "source_type": "txt"},
+        metadata={"chunk_id": f"{hash_existing}_chunk_0000", "chunk_index": 0},
     )
 
     chunk_failing_1 = Document(
         page_content="Failing doc chunk 1.",
-        metadata={"document_id": doc_failing, "chunk_id": f"{doc_failing}_chunk_0000", "source_type": "txt"},
+        metadata={"chunk_id": f"{hash_failing}_chunk_0000", "chunk_index": 0},
     )
     chunk_failing_2 = Document(
         page_content="Failing doc chunk 2.",
-        metadata={"document_id": doc_failing, "chunk_id": f"{doc_failing}_chunk_0001", "source_type": "txt"},
+        metadata={"chunk_id": f"{hash_failing}_chunk_0001", "chunk_index": 1},
     )
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        # Step 1: Index existing document successfully
-        add_document_chunks(doc_existing, [chunk_existing], "hash_ee", persist_directory=tmp_dir)
-        assert document_exists(doc_existing, persist_directory=tmp_dir) is True
+        add_chunks_for_hash(hash_existing, [chunk_existing], persist_directory=tmp_dir)
+        assert hash_index_exists(hash_existing, persist_directory=tmp_dir) is True
 
-        # Step 2: Simulate failure during add_documents where partial data was inserted
         store = get_vector_store(tmp_dir)
         embeddings = get_embeddings()
 
         def failing_add_documents(documents, ids=None, **kwargs):
-            # Simulate a partial write before failure occurs
             dummy_vec = embeddings.embed_query(documents[0].page_content)
             store._collection.add(
                 ids=[ids[0]],
@@ -290,65 +200,303 @@ def test_failed_indexing_rollback():
 
         with patch.object(store, "add_documents", side_effect=failing_add_documents):
             with pytest.raises(RuntimeError, match="Simulated mid-indexing"):
-                add_document_chunks(
-                    document_id=doc_failing,
+                add_chunks_for_hash(
+                    content_hash=hash_failing,
                     chunks=[chunk_failing_1, chunk_failing_2],
-                    content_hash="hash_ff",
                     persist_directory=tmp_dir,
                 )
 
-        # Step 3: Verify rollback succeeded - failing doc is NOT in ChromaDB
-        assert document_exists(doc_failing, persist_directory=tmp_dir) is False
-        res_failing = store.get(where={"document_id": doc_failing})
+        assert hash_index_exists(hash_failing, persist_directory=tmp_dir) is False
+        res_failing = store.get(where={"content_hash": hash_failing})
         assert len(res_failing["ids"]) == 0
 
-        # Step 4: Verify existing document was completely unaffected
-        assert document_exists(doc_existing, persist_directory=tmp_dir) is True
-        res_existing = store.get(where={"document_id": doc_existing})
+        assert hash_index_exists(hash_existing, persist_directory=tmp_dir) is True
+        res_existing = store.get(where={"content_hash": hash_existing})
         assert len(res_existing["ids"]) == 1
 
 
 def test_input_validation_and_unsupported_metadata():
-    """Test 9: Validates document IDs, chunk lists, content hashes, and rejects nested/non-scalar metadata."""
-    doc_id = "doc_00000000000000000000000000000004"
+    """Test 6: Validates content hashes, chunk lists, canonical chunk IDs, and rejects non-scalar metadata."""
+    content_hash = "1" * 64
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
         # Empty chunk list
         with pytest.raises(ValueError, match="Cannot index empty chunk list"):
-            add_document_chunks(doc_id, [], "hash_123", persist_directory=tmp_dir)
-
-        # Missing document_id
-        with pytest.raises(ValueError, match="valid non-empty document_id"):
-            add_document_chunks("", [Document(page_content="test")], "hash_123", persist_directory=tmp_dir)
+            add_chunks_for_hash(content_hash, [], persist_directory=tmp_dir)
 
         # Missing content_hash
         with pytest.raises(ValueError, match="valid non-empty content_hash"):
-            add_document_chunks(doc_id, [Document(page_content="test")], "", persist_directory=tmp_dir)
+            add_chunks_for_hash("", [Document(page_content="test")], persist_directory=tmp_dir)
 
-        # Mismatched chunk document_id
-        bad_doc_chunk = Document(
-            page_content="Mismatched doc id chunk",
-            metadata={"document_id": "different_doc", "chunk_id": "chunk_001"},
-        )
-        with pytest.raises(ValueError, match="Chunk at index 0 has document_id 'different_doc'"):
-            add_document_chunks(doc_id, [bad_doc_chunk], "hash_123", persist_directory=tmp_dir)
-
-        # Missing chunk_id
+        # Missing or non-canonical chunk_id
         no_chunk_id = Document(
             page_content="Missing chunk id",
-            metadata={"document_id": doc_id},
+            metadata={"chunk_index": 0},
         )
-        with pytest.raises(ValueError, match="missing required 'chunk_id' metadata"):
-            add_document_chunks(doc_id, [no_chunk_id], "hash_123", persist_directory=tmp_dir)
+        with pytest.raises(ValueError, match="invalid canonical chunk_id"):
+            add_chunks_for_hash(content_hash, [no_chunk_id], persist_directory=tmp_dir)
+
+        # Mismatched chunk_id vs chunk_index
+        bad_index_chunk = Document(
+            page_content="Mismatched index chunk",
+            metadata={"chunk_id": f"{content_hash}_chunk_0005", "chunk_index": 0},
+        )
+        with pytest.raises(ValueError, match="expected"):
+            add_chunks_for_hash(content_hash, [bad_index_chunk], persist_directory=tmp_dir)
 
         # Non-scalar metadata (e.g. list or nested dict) must be rejected
         nested_meta_chunk = Document(
             page_content="Nested metadata test",
             metadata={
-                "document_id": doc_id,
-                "chunk_id": f"{doc_id}_chunk_0000",
-                "tags": ["legal", "contract"],  # Lists are unsupported by Chroma
+                "chunk_id": f"{content_hash}_chunk_0000",
+                "chunk_index": 0,
+                "tags": ["legal", "contract"],
             },
         )
         with pytest.raises(ValueError, match="Unsupported non-scalar metadata value"):
-            add_document_chunks(doc_id, [nested_meta_chunk], "hash_123", persist_directory=tmp_dir)
+            add_chunks_for_hash(content_hash, [nested_meta_chunk], persist_directory=tmp_dir)
+
+
+# --- S-17: Canonical Content-Hash Vectorstore Tests ---
+
+
+def test_canonical_hash_storage_metadata_and_no_document_id():
+    """S-17: Canonical chunks store exact IDs and content_hash without document_id."""
+    hash_1 = "a" * 64
+    chunks = [
+        Document(
+            page_content="Article 1: Equality before the law.",
+            metadata={
+                "document_id": "doc_should_be_stripped_000000000001",
+                "chunk_id": f"{hash_1}_chunk_0000",
+                "chunk_index": 0,
+                "start_index": 0,
+                "page": 1,
+                "section_heading": "Article 1",
+                "source_type": "pdf",
+                "source_name": "const.pdf",
+            },
+        ),
+        Document(
+            page_content="Article 2: Right to life and personal liberty.",
+            metadata={
+                "chunk_id": f"{hash_1}_chunk_0001",
+                "chunk_index": 1,
+                "start_index": 36,
+                "page": None,
+                "section_heading": None,
+                "source_type": "pdf",
+                "source_name": "const.pdf",
+            },
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        count = add_chunks_for_hash(hash_1, chunks, persist_directory=tmp_dir)
+        assert count == 2
+        assert hash_index_exists(hash_1, persist_directory=tmp_dir) is True
+        assert get_hash_chunk_count(hash_1, persist_directory=tmp_dir) == 2
+
+        store = get_vector_store(tmp_dir)
+        res = store.get(ids=[f"{hash_1}_chunk_0000", f"{hash_1}_chunk_0001"])
+        assert len(res["ids"]) == 2
+        for meta in res["metadatas"]:
+            assert meta["content_hash"] == hash_1
+            assert "document_id" not in meta
+            assert "source_type" not in meta
+            assert "source_name" not in meta
+
+        assert res["metadatas"][0]["chunk_index"] == 0
+        assert res["metadatas"][0]["start_index"] == 0
+        assert "page" not in res["metadatas"][0]
+        assert res["metadatas"][0]["section_heading"] == "Article 1"
+        assert res["metadatas"][1]["chunk_index"] == 1
+        assert res["metadatas"][1]["start_index"] == 36
+        assert "page" not in res["metadatas"][1]
+        assert res["metadatas"][1]["section_heading"] == ""
+
+
+def test_verify_hash_index_checks_complete_id_set_not_just_count():
+    """S-17: verify_hash_index passes for exact ID set and fails when IDs are missing or mismatched."""
+    hash_1 = "b" * 64
+    chunks = [
+        Document(
+            page_content="Chunk zero content.",
+            metadata={"chunk_id": f"{hash_1}_chunk_0000", "chunk_index": 0, "source_type": "txt"},
+        ),
+        Document(
+            page_content="Chunk one content.",
+            metadata={"chunk_id": f"{hash_1}_chunk_0001", "chunk_index": 1, "source_type": "txt"},
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        add_chunks_for_hash(hash_1, chunks, persist_directory=tmp_dir)
+
+        # Complete expected ID set passes
+        assert verify_hash_index(hash_1, expected_chunk_count=2, persist_directory=tmp_dir) is True
+        assert verify_hash_index(
+            hash_1,
+            expected_chunk_ids=[f"{hash_1}_chunk_0000", f"{hash_1}_chunk_0001"],
+            persist_directory=tmp_dir,
+        ) is True
+
+        # Missing ID fails (e.g. expecting 3 chunks when 2 exist, or expecting chunk_0002)
+        assert verify_hash_index(hash_1, expected_chunk_count=3, persist_directory=tmp_dir) is False
+        assert verify_hash_index(
+            hash_1,
+            expected_chunk_ids=[f"{hash_1}_chunk_0000", f"{hash_1}_chunk_0002"],
+            persist_directory=tmp_dir,
+        ) is False
+
+        # Matching count (2) but wrong IDs (gap: chunk_0000 and chunk_0002 instead of 0000 and 0001) fails!
+        store = get_vector_store(tmp_dir)
+        store.delete(ids=[f"{hash_1}_chunk_0001"])
+        embeddings = get_embeddings()
+        store._collection.add(
+            ids=[f"{hash_1}_chunk_0002"],
+            documents=["Gap chunk two."],
+            metadatas=[{"content_hash": hash_1, "chunk_index": 2}],
+            embeddings=[embeddings.embed_query("Gap chunk two.")],
+        )
+        assert get_hash_chunk_count(hash_1, persist_directory=tmp_dir) == 2
+        assert verify_hash_index(hash_1, expected_chunk_count=2, persist_directory=tmp_dir) is False
+
+
+def test_delete_hash_index_is_scoped_and_idempotent():
+    """S-17: delete_hash_index removes only target hash vectors and is idempotent on absent hashes."""
+    hash_a = "c" * 64
+    hash_b = "d" * 64
+
+    chunk_a = Document(
+        page_content="Hash A content.",
+        metadata={"chunk_id": f"{hash_a}_chunk_0000", "chunk_index": 0, "source_type": "txt"},
+    )
+    chunk_b = Document(
+        page_content="Hash B content.",
+        metadata={"chunk_id": f"{hash_b}_chunk_0000", "chunk_index": 0, "source_type": "txt"},
+    )
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        add_chunks_for_hash(hash_a, [chunk_a], persist_directory=tmp_dir)
+        add_chunks_for_hash(hash_b, [chunk_b], persist_directory=tmp_dir)
+
+        assert hash_index_exists(hash_a, persist_directory=tmp_dir) is True
+        assert hash_index_exists(hash_b, persist_directory=tmp_dir) is True
+
+        deleted = delete_hash_index(hash_a, persist_directory=tmp_dir)
+        assert deleted == 1
+        assert hash_index_exists(hash_a, persist_directory=tmp_dir) is False
+        assert get_hash_chunk_count(hash_a, persist_directory=tmp_dir) == 0
+
+        # Unrelated hash remains intact
+        assert hash_index_exists(hash_b, persist_directory=tmp_dir) is True
+        assert get_hash_chunk_count(hash_b, persist_directory=tmp_dir) == 1
+
+        # Deleting an already-absent hash is idempotent and returns 0
+        assert delete_hash_index(hash_a, persist_directory=tmp_dir) == 0
+        assert delete_hash_index("e" * 64, persist_directory=tmp_dir) == 0
+
+
+def test_canonical_metadata_excludes_source_fields_across_sources():
+    """S-19: Different source_type/source_name values cannot leak into shared canonical vectors."""
+    hash_1 = "e" * 64
+    hash_2 = "f" * 64
+
+    chunks_1 = [
+        Document(
+            page_content="Shared legal clause text.",
+            metadata={
+                "document_id": "doc_00000000000000000000000000000001",
+                "chunk_id": f"{hash_1}_chunk_0000",
+                "chunk_index": 0,
+                "start_index": 12,
+                "page": 3,
+                "section_heading": "Clause 3",
+                "source_type": "pdf",
+                "source_name": "contract_upload.pdf",
+            },
+        )
+    ]
+    chunks_2 = [
+        Document(
+            page_content="Shared legal clause text.",
+            metadata={
+                "document_id": "doc_00000000000000000000000000000002",
+                "chunk_id": f"{hash_2}_chunk_0000",
+                "chunk_index": 0,
+                "start_index": 12,
+                "page": None,
+                "section_heading": "Clause 3",
+                "source_type": "text",
+                "source_name": "pasted_notes.txt",
+            },
+        )
+    ]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        add_chunks_for_hash(hash_1, chunks_1, persist_directory=tmp_dir)
+        add_chunks_for_hash(hash_2, chunks_2, persist_directory=tmp_dir)
+
+        store = get_vector_store(tmp_dir)
+        res = store.get(ids=[f"{hash_1}_chunk_0000", f"{hash_2}_chunk_0000"])
+        assert len(res["metadatas"]) == 2
+        for meta in res["metadatas"]:
+            assert "document_id" not in meta
+            assert "source_type" not in meta
+            assert "source_name" not in meta
+            assert "page" not in meta
+            assert meta["chunk_index"] == 0
+            assert meta["start_index"] == 12
+            assert meta["section_heading"] == "Clause 3"
+
+
+def test_canonical_metadata_excludes_all_source_specific_keys_and_preserves_intrinsic_fields():
+    """S-20 audit: All source-specific keys (url, title, source, file_name, file_type, ocr_method, etc.) are excluded."""
+    content_hash = "9" * 64
+    chunk = Document(
+        page_content="Section 4: Confidentiality obligations.",
+        metadata={
+            "document_id": "doc_00000000000000000000000000000099",
+            "chunk_id": f"{content_hash}_chunk_0000",
+            "chunk_index": 0,
+            "start_index": 24,
+            "page": 2,
+            "section_heading": "Section 4",
+            "source_type": "url",
+            "source_name": "Confidentiality Policy",
+            "source": "https://example.com/policy",
+            "url": "https://example.com/policy",
+            "title": "Confidentiality Policy",
+            "file_name": "policy.html",
+            "file_type": "html",
+            "ocr_method": "native",
+        },
+    )
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        add_chunks_for_hash(content_hash, [chunk], persist_directory=tmp_dir)
+        store = get_vector_store(tmp_dir)
+        res = store.get(ids=[f"{content_hash}_chunk_0000"])
+        assert len(res["metadatas"]) == 1
+        meta = res["metadatas"][0]
+
+        for forbidden in (
+            "document_id",
+            "source_type",
+            "source_name",
+            "source",
+            "url",
+            "title",
+            "file_name",
+            "file_type",
+            "ocr_method",
+            "page",
+        ):
+            assert forbidden not in meta
+
+        assert meta["content_hash"] == content_hash
+        assert meta["chunk_id"] == f"{content_hash}_chunk_0000"
+        assert meta["chunk_index"] == 0
+        assert meta["start_index"] == 24
+        assert meta["section_heading"] == "Section 4"

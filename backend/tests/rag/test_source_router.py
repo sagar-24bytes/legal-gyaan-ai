@@ -17,7 +17,7 @@ if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
 from app.errors import AppError
-from app.rag.ingestion import IngestionOutcome
+from app.rag.ingestion import DuplicateReservation, IngestionOutcome
 from app.rag.source_router import ingest_source
 from app.schemas.contracts import IngestResult
 
@@ -75,6 +75,7 @@ def test_pdf_dispatch_and_warnings():
         warnings=warnings,
         find_duplicate_fn=None,
         persist_metadata_fn=None,
+        rollback_reservation_fn=None,
     )
     assert isinstance(res, IngestResult)
     assert res.warnings == warnings
@@ -100,6 +101,7 @@ def test_txt_dispatch():
         warnings=warnings,
         find_duplicate_fn=None,
         persist_metadata_fn=None,
+        rollback_reservation_fn=None,
     )
     assert res.source_type == "txt"
     assert res.warnings == warnings
@@ -124,6 +126,7 @@ def test_pasted_text_dispatch_with_title():
         warnings=[],
         find_duplicate_fn=None,
         persist_metadata_fn=None,
+        rollback_reservation_fn=None,
     )
     assert res.title == "My Clause"
 
@@ -148,6 +151,7 @@ def test_image_dispatch():
         warnings=warnings,
         find_duplicate_fn=None,
         persist_metadata_fn=None,
+        rollback_reservation_fn=None,
     )
     assert res.source_type == "image"
 
@@ -181,6 +185,7 @@ def test_url_dispatch_and_final_url_fallback():
         warnings=[],
         find_duplicate_fn=None,
         persist_metadata_fn=None,
+        rollback_reservation_fn=None,
     )
     assert res.url == "https://example.com/final"
 
@@ -273,7 +278,7 @@ def _setup_isolated_chroma(tmp_path, monkeypatch):
 
 
 def test_db_duplicate_callback_skips_indexing_and_persistence(tmp_path, monkeypatch):
-    """S-12 Test 1: find_duplicate_fn returning an existing ID skips vector creation and persist_metadata_fn."""
+    """S-12/S-19: READY reservation reuses canonical vectors, skips persist_metadata_fn? No—persists new doc record without vector writes."""
     from app.rag.vectorstore import get_vector_store, reset_vector_stores
 
     _setup_isolated_chroma(tmp_path, monkeypatch)
@@ -282,26 +287,35 @@ def test_db_duplicate_callback_skips_indexing_and_persistence(tmp_path, monkeypa
         first = ingest_source("text", text, title="Arbitration Clause")
 
         persist_calls = []
-        second = ingest_source(
-            "text",
-            text,
-            title="Arbitration Copy",
-            find_duplicate_fn=lambda h: first.document_id if h == first.content_hash else None,
-            persist_metadata_fn=lambda rec: persist_calls.append(rec),
-        )
+        rollbacks = []
+        with patch("app.rag.ingestion.add_chunks_for_hash", side_effect=AssertionError("Should not write vectors")):
+            second = ingest_source(
+                "text",
+                text,
+                title="Arbitration Copy",
+                find_duplicate_fn=lambda h: DuplicateReservation(
+                    reservation_status="READY",
+                    content_ready=True,
+                    canonical_document_id=first.document_id,
+                    canonical_chunk_count=first.num_chunks,
+                ),
+                persist_metadata_fn=lambda rec: persist_calls.append(rec),
+                rollback_reservation_fn=lambda: rollbacks.append(True),
+            )
 
-        assert second.document_id == first.document_id
+        assert second.document_id != first.document_id
         assert second.duplicate_of == first.document_id
         assert second.num_chunks == first.num_chunks
-        assert len(persist_calls) == 0
+        assert len(persist_calls) == 1
+        assert rollbacks == []
         assert len(get_vector_store().get()["ids"]) == first.num_chunks
     finally:
         reset_vector_stores()
 
 
 def test_no_duplicate_found_and_metadata_persistence_succeeds(tmp_path, monkeypatch):
-    """S-12 Tests 2 & 4: When find_duplicate_fn returns None, vectors are stored and persist_metadata_fn receives metadata."""
-    from app.rag.vectorstore import document_exists, reset_vector_stores
+    """S-12/S-19: When find_duplicate_fn returns NEW, vectors are stored and persist_metadata_fn receives metadata."""
+    from app.rag.vectorstore import hash_index_exists, reset_vector_stores
 
     _setup_isolated_chroma(tmp_path, monkeypatch)
     try:
@@ -311,12 +325,13 @@ def test_no_duplicate_found_and_metadata_persistence_succeeds(tmp_path, monkeypa
             "Section 7: Confidentiality obligations survive termination for three years.",
             source_name="NDA Clause",
             title="NDA Clause",
-            find_duplicate_fn=lambda _h: None,
+            find_duplicate_fn=lambda _h: DuplicateReservation(reservation_status="NEW"),
             persist_metadata_fn=lambda rec: persisted.append(rec),
+            rollback_reservation_fn=lambda: None,
         )
 
         assert res.duplicate_of is None
-        assert document_exists(res.document_id) is True
+        assert hash_index_exists(res.content_hash) is True
         assert len(persisted) == 1
         rec = persisted[0]
         assert rec["document_id"] == res.document_id
@@ -332,8 +347,8 @@ def test_no_duplicate_found_and_metadata_persistence_succeeds(tmp_path, monkeypa
 
 
 def test_backward_compatibility_without_callbacks(tmp_path, monkeypatch):
-    """S-12 Test 3: Calling ingest_source() without callbacks preserves ChromaDB duplicate detection."""
-    from app.rag.vectorstore import reset_vector_stores
+    """S-12/S-19: Calling ingest_source() without callbacks preserves canonical ChromaDB reuse."""
+    from app.rag.vectorstore import get_hash_chunk_count, reset_vector_stores
 
     _setup_isolated_chroma(tmp_path, monkeypatch)
     try:
@@ -341,16 +356,17 @@ def test_backward_compatibility_without_callbacks(tmp_path, monkeypatch):
         first = ingest_source("text", text, title="Notice")
         second = ingest_source("text", text, title="Notice Copy")
 
-        assert second.document_id == first.document_id
-        assert second.duplicate_of == first.document_id
+        assert second.document_id != first.document_id
+        assert second.content_hash == first.content_hash
         assert second.num_chunks == first.num_chunks
+        assert get_hash_chunk_count(first.content_hash) == first.num_chunks
     finally:
         reset_vector_stores()
 
 
 def test_metadata_persistence_failure_rolls_back_only_new_vectors(tmp_path, monkeypatch):
-    """S-12 Test 5: DB persistence failure deletes newly indexed vectors, preserves unrelated docs, and re-raises."""
-    from app.rag.vectorstore import document_exists, get_vector_store, reset_vector_stores
+    """S-12/S-19: NEW DB persistence failure deletes newly indexed vectors, calls rollback, keeps other hashes."""
+    from app.rag.vectorstore import get_vector_store, hash_index_exists, reset_vector_stores
 
     _setup_isolated_chroma(tmp_path, monkeypatch)
     try:
@@ -359,6 +375,7 @@ def test_metadata_persistence_failure_rolls_back_only_new_vectors(tmp_path, monk
             "Existing Document: Landlord shall maintain structural integrity.",
             title="Existing Doc",
         )
+        rollbacks = []
 
         def failing_persist(_rec):
             raise RuntimeError("Simulated SQLite commit failure")
@@ -368,34 +385,68 @@ def test_metadata_persistence_failure_rolls_back_only_new_vectors(tmp_path, monk
                 "text",
                 "Failing Document: Tenant shall pay utility bills monthly.",
                 title="Failing Doc",
+                find_duplicate_fn=lambda _h: DuplicateReservation(reservation_status="NEW"),
                 persist_metadata_fn=failing_persist,
+                rollback_reservation_fn=lambda: rollbacks.append(True),
             )
 
-        # Unrelated existing document remains intact; only failed document's vectors were rolled back
-        assert document_exists(existing.document_id) is True
+        assert rollbacks == [True]
+        assert hash_index_exists(existing.content_hash) is True
         assert len(get_vector_store().get()["ids"]) == existing.num_chunks
     finally:
         reset_vector_stores()
 
 
 def test_rollback_cleanup_failure_preserves_original_exception(tmp_path, monkeypatch, caplog):
-    """S-12 Test 6: Cleanup failure logs an error without masking the original persistence exception."""
+    """S-12/S-19: Cleanup failure logs an error without masking the original persistence exception."""
     from app.rag.vectorstore import reset_vector_stores
 
     _setup_isolated_chroma(tmp_path, monkeypatch)
     try:
+        rollbacks = []
+
         def failing_persist(_rec):
             raise RuntimeError("Original DB error")
 
-        with patch("app.rag.ingestion.delete_document_index", side_effect=OSError("Chroma cleanup crashed")):
+        with patch("app.rag.ingestion.delete_hash_index", side_effect=OSError("Chroma cleanup crashed")):
             with pytest.raises(RuntimeError, match="Original DB error"):
                 ingest_source(
                     "text",
                     "Indemnity Clause: Each party indemnifies the other against losses.",
                     title="Indemnity",
+                    find_duplicate_fn=lambda _h: DuplicateReservation(reservation_status="NEW"),
                     persist_metadata_fn=failing_persist,
+                    rollback_reservation_fn=lambda: rollbacks.append(True),
                 )
 
+        assert rollbacks == [True]
         assert "Vector rollback failed" in caplog.text
     finally:
         reset_vector_stores()
+
+
+def test_all_three_callbacks_forwarded_and_partial_rejected():
+    """S-19: All three callbacks are forwarded unchanged; partial callback config is rejected."""
+    docs = [Document(page_content="Callback forwarding test content.", metadata={"source_type": "txt"})]
+    outcome = _make_outcome()
+    fn_dup = lambda _h: None
+    fn_persist = lambda _r: None
+    fn_rollback = lambda: None
+
+    with patch("app.rag.source_router.load_txt_file", return_value=(docs, [])), patch(
+        "app.rag.source_router.ingest_documents", return_value=outcome
+    ) as mock_ingest:
+        ingest_source(
+            "txt",
+            "/tmp/test.txt",
+            find_duplicate_fn=fn_dup,
+            persist_metadata_fn=fn_persist,
+            rollback_reservation_fn=fn_rollback,
+        )
+
+    assert mock_ingest.call_args.kwargs["find_duplicate_fn"] is fn_dup
+    assert mock_ingest.call_args.kwargs["persist_metadata_fn"] is fn_persist
+    assert mock_ingest.call_args.kwargs["rollback_reservation_fn"] is fn_rollback
+
+    with pytest.raises(ValueError, match="Partial reservation callback configuration"):
+        ingest_source("text", "Some valid legal text for partial callback test.", find_duplicate_fn=fn_dup)
