@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 from typing import Any, Callable, Tuple
 import urllib.parse
 import uuid
@@ -291,6 +292,71 @@ def validate_pasted_text(text: str) -> str:
 # Callback Factories for Canonical RAG Integration (Task O-Integration-06A)
 # ---------------------------------------------------------------------------
 
+_RESERVATION_INFO_KEY = "_sqlite_write_reservation"
+
+
+@sa.event.listens_for(Session, "after_transaction_end")
+def _clear_reservation_marker(session: Session, transaction: Any) -> None:
+    """Clear active write reservation tracking once the session exits all transactions."""
+    if not session.in_transaction():
+        session.info.pop(_RESERVATION_INFO_KEY, None)
+
+
+def _safe_rollback(db: Session) -> None:
+    """Roll back an active SQLAlchemy transaction without masking prior exceptions."""
+    try:
+        if db.in_transaction():
+            db.rollback()
+    except Exception as exc:
+        logger.warning("Error during SQLite transaction rollback: %s", exc)
+    finally:
+        if not db.in_transaction():
+            db.info.pop(_RESERVATION_INFO_KEY, None)
+
+
+def _is_sqlite_lock_error(exc: sa.exc.OperationalError) -> bool:
+    """Classify SQLite lock/busy errors using DBAPI error codes with message fallback."""
+    orig = getattr(exc, "orig", None)
+    err_code = getattr(orig, "sqlite_errorcode", None)
+    if isinstance(err_code, int) and (err_code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    err_name = str(getattr(orig, "sqlite_errorname", "") or "").upper()
+    if err_name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+        return True
+    err_msg = str(exc).lower()
+    return (
+        "database is locked" in err_msg
+        or "database table is locked" in err_msg
+        or "database is busy" in err_msg
+    )
+
+
+def _begin_immediate(db: Session) -> None:
+    """Acquire a SQLite write reservation or raise AppError('BUSY') on lock timeout."""
+    if db.in_transaction():
+        if db.info.get(_RESERVATION_INFO_KEY):
+            raise RuntimeError(
+                "An active SQLite write reservation is already held on this session."
+            )
+        if db.new or db.dirty or db.deleted:
+            raise RuntimeError(
+                "Cannot acquire BEGIN IMMEDIATE reservation while session has uncommitted pending changes."
+            )
+        db.rollback()
+    try:
+        db.execute(sa.text("BEGIN IMMEDIATE"))
+        db.info[_RESERVATION_INFO_KEY] = True
+    except sa.exc.OperationalError as exc:
+        _safe_rollback(db)
+        if _is_sqlite_lock_error(exc):
+            logger.warning("SQLite write lock contention timed out during BEGIN IMMEDIATE: %s", exc)
+            raise AppError(
+                "BUSY",
+                "Another write operation is currently in progress. Please try again shortly.",
+            ) from exc
+        raise
+
+
 def make_duplicate_finder(db: Session) -> Callable[[str], DuplicateReservation]:
     """
     Factory creating a duplicate detection callback for RAG.
@@ -310,10 +376,7 @@ def make_duplicate_finder(db: Session) -> Callable[[str], DuplicateReservation]:
             raise ValueError("A valid non-empty content_hash string is required.")
 
         # 1. Acquire SQLite write reservation via BEGIN IMMEDIATE
-        # Roll back any stale read transaction before upgrading to IMMEDIATE write lock
-        if db.in_transaction():
-            db.rollback()
-        db.execute(sa.text("BEGIN IMMEDIATE"))
+        _begin_immediate(db)
 
         # 2. Query documents matching content_hash
         docs = (
@@ -432,7 +495,7 @@ def make_metadata_persister(
             logger.info("Committed metadata record for document_id '%s' in SQLite.", doc.document_id)
             return doc
         except Exception as exc:
-            db.rollback()
+            _safe_rollback(db)
             logger.exception("Failed to persist document metadata for '%s': %s", doc_id, exc)
             raise AppError("INTERNAL_ERROR", "Failed to save document metadata in database") from exc
 
@@ -450,12 +513,9 @@ def make_reservation_rollbacker(db: Session) -> Callable[[], None]:
        exception (e.g. EXTRACTION_FAILED, FILE_TOO_LARGE) is never masked.
     """
     def rollback_reservation() -> None:
-        try:
-            if db.in_transaction():
-                db.rollback()
-                logger.info("Rolled back active SQLite reservation transaction.")
-        except Exception as exc:
-            logger.warning("Error during SQLite reservation rollback: %s", exc)
+        if db.in_transaction():
+            _safe_rollback(db)
+            logger.info("Rolled back active SQLite reservation transaction.")
 
     return rollback_reservation
 
@@ -633,13 +693,11 @@ def _remove_stored_file(stored_path: str | None) -> None:
 
 def delete_document(document_id: str, db: Session) -> dict[str, Any]:
     """Delete one document record without deleting shared canonical vectors."""
-    if db.in_transaction():
-        db.rollback()
     try:
-        db.execute(sa.text("BEGIN IMMEDIATE"))
+        _begin_immediate(db)
         doc = db.query(Document).filter(Document.document_id == document_id).first()
         if doc is None:
-            db.rollback()
+            _safe_rollback(db)
             raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
 
         content_hash = doc.content_hash
@@ -667,12 +725,10 @@ def delete_document(document_id: str, db: Session) -> dict[str, Any]:
         doc.status = "deleting"
         db.commit()
     except AppError:
-        if db.in_transaction():
-            db.rollback()
+        _safe_rollback(db)
         raise
     except Exception:
-        if db.in_transaction():
-            db.rollback()
+        _safe_rollback(db)
         raise
 
     if content_hash:
@@ -692,10 +748,8 @@ def delete_document(document_id: str, db: Session) -> dict[str, Any]:
             ) from exc
 
     # Reacquire the SQLite writer lock and verify this is still the final reference.
-    if db.in_transaction():
-        db.rollback()
     try:
-        db.execute(sa.text("BEGIN IMMEDIATE"))
+        _begin_immediate(db)
         current = db.query(Document).filter(Document.document_id == document_id).first()
         if current is None:
             db.commit()
@@ -717,12 +771,10 @@ def delete_document(document_id: str, db: Session) -> dict[str, Any]:
         db.delete(current)
         db.commit()
     except AppError:
-        if db.in_transaction():
-            db.rollback()
+        _safe_rollback(db)
         raise
     except Exception:
-        if db.in_transaction():
-            db.rollback()
+        _safe_rollback(db)
         raise
     _remove_stored_file(stored_path)
     return {
