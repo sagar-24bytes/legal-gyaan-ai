@@ -28,11 +28,14 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 from app.api.router import api_router
 from app.config import settings
 from app.errors import AppError, FROZEN_ERROR_CODES, get_default_message, make_error_envelope
-from app.services.db import init_db
+from app.services.db import engine, init_db
+from app.services.security import limiter, rate_limit_exceeded_handler
 
 logger = logging.getLogger("legal_gyaan_ai")
 
@@ -50,7 +53,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Application lifespan context manager for startup and shutdown events.
     Ensures local storage directories exist without eager initialization of heavy models.
     """
-    # 1. Startup: ensure local directories exist and database is initialized
+    # 1. Startup: configure logging if unconfigured, ensure local directories & database
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
     logger.info("Initializing Legal Gyaan AI application...")
     init_storage_directories()
     init_db()
@@ -58,8 +66,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield
 
-    # 2. Shutdown: clean up any shared resources
+    # 2. Shutdown: clean up shared resources
     logger.info("Shutting down Legal Gyaan AI application...")
+    engine.dispose()
 
 
 def create_app() -> FastAPI:
@@ -80,9 +89,13 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    application.state.limiter = limiter
+
     # -------------------------------------------------------------------------
-    # 1. CORS Middleware (Master Plan §8.6)
+    # 1. Rate Limiting & CORS Middleware (Master Plan §8.6)
+    # CORSMiddleware is added last so it wraps SlowAPIMiddleware as outermost.
     # -------------------------------------------------------------------------
+    application.add_middleware(SlowAPIMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins_list,
@@ -94,6 +107,7 @@ def create_app() -> FastAPI:
     # -------------------------------------------------------------------------
     # 2. Standard Exception Handlers (Master Plan §5.9, §8.6)
     # -------------------------------------------------------------------------
+    application.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
     @application.exception_handler(AppError)
     def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
         """Handler for known application domain errors returning frozen envelope."""

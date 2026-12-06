@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import ipaddress
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import shutil
@@ -576,7 +577,10 @@ def process_file_upload(file: UploadFile, db: Session) -> IngestResult:
     except Exception as exc:
         saved_path.unlink(missing_ok=True)
         logger.exception("Unexpected error during RAG ingestion of '%s': %s", orig_name, exc)
-        raise AppError("EXTRACTION_FAILED", f"Failed to ingest document: {exc}") from exc
+        raise AppError(
+            "EXTRACTION_FAILED",
+            "Failed to extract text from the document. The file may be corrupt or unreadable.",
+        ) from exc
 
 
 def process_text_ingest(request: TextIngestRequest, db: Session) -> IngestResult:
@@ -603,7 +607,10 @@ def process_text_ingest(request: TextIngestRequest, db: Session) -> IngestResult
         ) from exc
     except Exception as exc:
         logger.exception("Unexpected error during text ingestion: %s", exc)
-        raise AppError("EXTRACTION_FAILED", f"Failed to process pasted text: {exc}") from exc
+        raise AppError(
+            "EXTRACTION_FAILED",
+            "Failed to process pasted text.",
+        ) from exc
 
 
 def process_url_ingest(request: UrlIngestRequest, db: Session) -> IngestResult:
@@ -629,7 +636,10 @@ def process_url_ingest(request: UrlIngestRequest, db: Session) -> IngestResult:
         ) from exc
     except Exception as exc:
         logger.exception("Unexpected error during URL ingestion: %s", exc)
-        raise AppError("URL_FETCH_FAILED", f"Failed to ingest URL: {exc}") from exc
+        raise AppError(
+            "URL_FETCH_FAILED",
+            "Could not retrieve the webpage. Please verify the URL is reachable.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +684,50 @@ def get_document(document_id: str, db: Session) -> dict[str, Any]:
     if doc is None:
         raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
     return serialize_document(doc)
+
+
+_MEDIA_TYPE_BY_EXTENSION: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
+
+def get_document_file(document_id: str, db: Session) -> tuple[Path, str, str]:
+    """Validate and resolve a stored document file path within UPLOAD_DIR."""
+    doc = db.query(Document).filter(Document.document_id == document_id).first()
+    if doc is None or doc.status == "deleting":
+        raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
+    if not doc.stored_path:
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document does not have a downloadable file.")
+
+    try:
+        candidate = Path(doc.stored_path).resolve()
+        upload_root = settings.resolved_upload_dir.resolve()
+    except OSError as exc:
+        logger.warning("Failed resolving file path for document '%s': %s", document_id, exc)
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document file is not available.") from exc
+
+    if candidate == upload_root or upload_root not in candidate.parents:
+        logger.error("Refusing to serve stored file outside upload directory for document '%s'", document_id)
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document file is not available.")
+
+    if not candidate.is_file():
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document file is not available.")
+
+    ext = candidate.suffix.lower()
+    media_type = _MEDIA_TYPE_BY_EXTENSION.get(ext)
+    if media_type is None:
+        guessed, _ = mimetypes.guess_type(candidate.name)
+        media_type = guessed or "application/octet-stream"
+
+    safe_name = Path(doc.source_name or candidate.name).name.replace('"', "").replace("\r", "").replace("\n", "")
+    if not safe_name:
+        safe_name = candidate.name
+
+    return candidate, media_type, safe_name
 
 
 def _remove_stored_file(stored_path: str | None) -> None:

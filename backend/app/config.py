@@ -10,13 +10,21 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
 class Settings(BaseSettings):
     """
     Project settings loaded from environment variables and .env file.
     All defaults match the frozen Master Implementation Plan v1.1 and v2.0.
     """
     model_config = SettingsConfigDict(
-        env_file=(".env", "backend/.env"),
+        env_file=(
+            str(_REPO_ROOT / ".env"),
+            str(_BACKEND_ROOT / ".env"),
+            ".env",
+        ),
         env_file_encoding="utf-8",
         extra="ignore",
     )

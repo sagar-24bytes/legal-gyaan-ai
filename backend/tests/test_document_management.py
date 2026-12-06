@@ -3,10 +3,11 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from app.api.documents import get_document_file_endpoint
 from app.config import settings
 from app.errors import AppError
 from app.services.db import Base, create_db_engine, Document
-from app.services.document_service import delete_document, get_document, list_documents
+from app.services.document_service import delete_document, get_document, get_document_file, list_documents
 
 
 @pytest.fixture
@@ -98,3 +99,74 @@ def test_delete_last_reference_succeeds_and_removes_file(db_session, tmp_path, m
     assert deleted_hashes == ["only-hash"]
     assert db_session.query(Document).filter_by(document_id="doc_only").first() is None
     assert not file_a.exists()
+
+
+def test_get_document_file_serves_valid_uploaded_files(db_session, tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
+
+    pdf_file = upload_dir / "uuid-contract.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n...")
+    txt_file = upload_dir / "uuid-notes.txt"
+    txt_file.write_text("lease terms", encoding="utf-8")
+
+    add_doc(db_session, "doc_pdf", "h-pdf", str(pdf_file))
+    db_session.add(Document(
+        document_id="doc_txt",
+        source_type="txt",
+        source_name="../evil/notes\".txt",
+        num_chunks=1,
+        status="ready",
+        warnings=[],
+        content_hash="h-txt",
+        stored_path=str(txt_file),
+        created_at=datetime.now(timezone.utc),
+    ))
+    db_session.commit()
+
+    path_resolved, media_type, filename = get_document_file("doc_pdf", db_session)
+    assert path_resolved == pdf_file.resolve()
+    assert media_type == "application/pdf"
+    assert filename == "doc_pdf.pdf"
+
+    response = get_document_file_endpoint(document_id="doc_txt", db=db_session)
+    assert response.path == str(txt_file.resolve())
+    assert response.media_type == "text/plain; charset=utf-8"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "evil" not in response.headers["content-disposition"]
+    assert "notes.txt" in response.headers["content-disposition"]
+
+
+def test_get_document_file_rejects_missing_deleting_nonfile_and_traversal(db_session, tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
+
+    outside_file = tmp_path / "secret.pdf"
+    outside_file.write_bytes(b"secret")
+    missing_disk_file = upload_dir / "gone.pdf"
+
+    add_doc(db_session, "doc_outside", "h1", str(outside_file))
+    add_doc(db_session, "doc_missing_file", "h2", str(missing_disk_file))
+    add_doc(db_session, "doc_no_file", "h3", None)
+    db_session.add(Document(
+        document_id="doc_deleting",
+        source_type="pdf",
+        source_name="del.pdf",
+        num_chunks=1,
+        status="deleting",
+        warnings=[],
+        content_hash="h4",
+        stored_path=str(upload_dir / "del.pdf"),
+        created_at=datetime.now(timezone.utc),
+    ))
+    (upload_dir / "del.pdf").write_bytes(b"del")
+    db_session.commit()
+
+    for doc_id in ("does_not_exist", "doc_outside", "doc_missing_file", "doc_no_file", "doc_deleting"):
+        with pytest.raises(AppError) as exc:
+            get_document_file(doc_id, db_session)
+        assert exc.value.code == "DOCUMENT_NOT_FOUND"
+        assert str(outside_file) not in exc.value.message
+        assert str(upload_dir) not in exc.value.message

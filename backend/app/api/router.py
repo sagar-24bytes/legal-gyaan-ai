@@ -11,6 +11,7 @@ Sub-routers will be mounted here as they are implemented:
 
 from fastapi import APIRouter
 from app.api.chat import router as chat_router
+from app.api.conversations import router as conversations_router
 from app.api.documents import router as documents_router
 from app.api.health import router as health_router
 
@@ -24,3 +25,6 @@ api_router.include_router(documents_router)
 
 # F-07: Document-Scoped Chat Endpoint
 api_router.include_router(chat_router)
+
+# Conversation History Retrieval Endpoint
+api_router.include_router(conversations_router)

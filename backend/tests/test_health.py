@@ -283,3 +283,36 @@ def test_12_route_mounted_in_fastapi_and_openapi():
     health_op = paths["/health"]["get"]
     assert "Health" in health_op.get("tags", [])
     assert "200" in health_op.get("responses", {})
+    assert "/health/ready" in paths
+
+
+def test_13_chroma_health_does_not_create_missing_dir_and_database_check_works(tmp_path, monkeypatch):
+    from app.api.health import readiness_check
+    from app.services.db import Base, create_db_engine
+    from app.services.health import check_database_health, get_readiness_status
+
+    missing_chroma = tmp_path / "missing_chroma"
+    monkeypatch.setattr(settings, "CHROMA_DIR", str(missing_chroma))
+    assert check_chroma_health() is False
+    assert not missing_chroma.exists()
+
+    db_file = tmp_path / "sub" / "app.db"
+    assert check_database_health(create_db_engine(str(db_file))) is False
+    assert not db_file.exists()
+
+    db_file.parent.mkdir(parents=True)
+    eng = create_db_engine(str(db_file))
+    Base.metadata.create_all(eng)
+    try:
+        assert check_database_health(eng) is True
+        res = get_readiness_status(
+            ollama_checker=lambda: True,
+            chroma_checker=lambda: True,
+            tesseract_checker=lambda: True,
+            db_checker=lambda: check_database_health(eng),
+        )
+        assert res.status == "ok"
+        assert res.database is True
+        assert callable(readiness_check)
+    finally:
+        eng.dispose()

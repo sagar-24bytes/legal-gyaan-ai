@@ -13,6 +13,7 @@ from app.rag import retrieve_chunks
 from app.schemas.api import ChatRequest
 from app.schemas.contracts import AnswerResponse, RetrievedChunk
 from app.services.db import Conversation, Document, Message
+from app.services.security import acquire_llm_slot
 
 logger = logging.getLogger("legal_gyaan_ai.chat")
 
@@ -141,16 +142,62 @@ def process_chat(request: ChatRequest, db: Session) -> dict[str, Any]:
             latency_ms=0,
         )
     else:
-        # The real chat endpoint never returns the graph's test-only stub response.
-        from app.answer.model import check_llm_ready
-        if not check_llm_ready():
-            raise AppError("LLM_UNAVAILABLE", "The local Ollama model is unavailable.")
-        from app.answer.graph import run_answer_graph
-        answer = run_answer_graph(question=question, chunks=chunks)
+        # The real chat endpoint never returns the graph's test-only stub response,
+        # and acquires the process-wide LLM semaphore to serialize local Ollama calls.
+        with acquire_llm_slot():
+            from app.answer.model import check_llm_ready
+            if not check_llm_ready():
+                raise AppError("LLM_UNAVAILABLE", "The local Ollama model is unavailable.")
+            from app.answer.graph import run_answer_graph
+            answer = run_answer_graph(question=question, chunks=chunks)
 
     _persist_message(db, conversation_id, "assistant", answer.model_dump(mode="json"))
     return {
         "conversation_id": conversation_id,
         "document_id": document.document_id,
         "response": answer,
+    }
+
+
+def get_conversation_history(conversation_id: str, db: Session) -> dict[str, Any]:
+    """Retrieve a conversation, its document context, and chronological messages."""
+    clean_id = (conversation_id or "").strip()
+    if not clean_id or len(clean_id) > 64:
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested conversation does not exist.")
+
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.conversation_id == clean_id)
+        .first()
+    )
+    if conversation is None:
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested conversation does not exist.")
+
+    document = (
+        db.query(Document)
+        .filter(Document.document_id == conversation.document_id)
+        .first()
+    )
+    messages = (
+        db.query(Message)
+        .filter(Message.conversation_id == conversation.conversation_id)
+        .order_by(Message.created_at.asc())
+        .all()
+    )
+
+    return {
+        "conversation_id": conversation.conversation_id,
+        "document_id": conversation.document_id,
+        "document_source_name": document.source_name if document else None,
+        "document_title": document.title if document else None,
+        "created_at": conversation.created_at.isoformat(),
+        "messages": [
+            {
+                "message_id": msg.message_id,
+                "role": msg.role,
+                "content": dict(msg.content_json or {}),
+                "created_at": msg.created_at.isoformat(),
+            }
+            for msg in messages
+        ],
     }

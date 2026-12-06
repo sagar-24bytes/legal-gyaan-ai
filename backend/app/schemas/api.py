@@ -5,6 +5,8 @@ Authoritative source: docs/MASTER_PLAN.pdf (Section 8.2, Section 8.3).
 Owned by Ojasvi.
 """
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 from app.schemas.contracts import AnswerResponse
 
@@ -77,6 +79,24 @@ class ChatResponse(BaseModel):
     conversation_id: str
     document_id: str
     response: "AnswerResponse"
+
+
+class ConversationMessageResponse(BaseModel):
+    """Single message entry within a conversation history payload."""
+    message_id: str
+    role: str
+    content: dict[str, Any]
+    created_at: str
+
+
+class ConversationHistoryResponse(BaseModel):
+    """Response payload for GET /conversations/{conversation_id}."""
+    conversation_id: str
+    document_id: str
+    document_source_name: str | None = None
+    document_title: str | None = None
+    created_at: str
+    messages: list[ConversationMessageResponse]
 
 
 ChatResponse.model_rebuild()

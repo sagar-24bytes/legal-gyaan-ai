@@ -18,7 +18,13 @@ Exempt from shared ACCESS_TOKEN requirement (Master Plan §8.6).
 """
 
 from fastapi import APIRouter
-from app.services.health import HealthResponse, get_health_status
+from app.services.health import (
+    HealthResponse,
+    ReadinessResponse,
+    get_health_status,
+    get_readiness_status,
+)
+from app.services.security import limiter
 
 router = APIRouter()
 
@@ -30,9 +36,23 @@ router = APIRouter()
     description="Returns the operational status of FastAPI, Ollama, ChromaDB, and Tesseract.",
     tags=["Health"],
 )
+@limiter.exempt
 def health_check() -> HealthResponse:
     """
     Public health check endpoint.
     Accessible without authentication.
     """
     return get_health_status()
+
+
+@router.get(
+    "/health/ready",
+    response_model=ReadinessResponse,
+    summary="Operational Readiness Check",
+    description="Verifies SQLite database, Ollama, ChromaDB, and Tesseract readiness.",
+    tags=["Health"],
+)
+@limiter.exempt
+def readiness_check() -> ReadinessResponse:
+    """Public readiness endpoint verifying SQLite connectivity alongside AI dependencies."""
+    return get_readiness_status()

@@ -25,9 +25,12 @@ from pydantic import BaseModel, Field
 
 import chromadb
 import pytesseract
+import sqlalchemy as sa
+from sqlalchemy.engine import Engine
 
 from app.answer.model import check_llm_ready
 from app.config import settings
+from app.services.db import engine as default_db_engine
 
 logger = logging.getLogger("legal_gyaan_ai.health")
 
@@ -38,6 +41,16 @@ class HealthResponse(BaseModel):
     Conforms to Master Plan v2.0 §8.8.
     """
     status: str = Field(..., description="Overall service status: 'ok' or 'degraded'")
+    ollama: bool = Field(..., description="Availability of local Ollama service and target model")
+    chroma: bool = Field(..., description="Accessibility of local ChromaDB vector store")
+    tesseract: bool = Field(..., description="Availability of local Tesseract OCR engine")
+    version: str = Field(default="1.0", description="API version")
+
+
+class ReadinessResponse(BaseModel):
+    """Extended operational readiness response verifying SQLite alongside core subsystems."""
+    status: str = Field(..., description="Overall readiness status: 'ok' or 'degraded'")
+    database: bool = Field(..., description="SQLite database connectivity status")
     ollama: bool = Field(..., description="Availability of local Ollama service and target model")
     chroma: bool = Field(..., description="Accessibility of local ChromaDB vector store")
     tesseract: bool = Field(..., description="Availability of local Tesseract OCR engine")
@@ -64,21 +77,38 @@ def check_ollama_health(
         return False
 
 
+def check_database_health(target_engine: Engine | None = None) -> bool:
+    """Verify SQLite database connectivity via SELECT 1 without creating missing files."""
+    try:
+        eng = target_engine or default_db_engine
+        db_file = eng.url.database
+        if db_file and db_file != ":memory:" and not Path(db_file).is_file():
+            logger.warning("SQLite database file does not exist at '%s'", db_file)
+            return False
+        with eng.connect() as conn:
+            conn.execute(sa.text("SELECT 1"))
+        return True
+    except Exception as exc:
+        logger.warning("SQLite database health check failed: %s", exc)
+        return False
+
+
 def check_chroma_health(chroma_dir: str | None = None) -> bool:
     """
     Check if local ChromaDB storage is accessible and can respond to heartbeats.
-    Does NOT initialize embeddings or load heavy models.
+    Does NOT initialize embeddings, load heavy models, or create missing directories.
     """
     try:
-        storage_path = chroma_dir or settings.CHROMA_DIR
-        # Ensure path exists or can be resolved
-        path_obj = Path(storage_path)
-        if not path_obj.exists():
-            # If the directory doesn't exist yet, check if parent directory is writable
-            if not path_obj.parent.exists():
-                return False
+        path_obj = (
+            Path(chroma_dir).expanduser().resolve()
+            if chroma_dir
+            else settings.resolved_chroma_dir
+        )
+        if not path_obj.is_dir():
+            logger.warning("ChromaDB storage directory does not exist at '%s'", path_obj)
+            return False
 
-        client = chromadb.PersistentClient(path=str(path_obj.resolve()))
+        client = chromadb.PersistentClient(path=str(path_obj))
         heartbeat = client.heartbeat()
         return bool(heartbeat and heartbeat > 0)
     except Exception as exc:
@@ -110,10 +140,11 @@ def get_health_status(
     ollama_checker: Callable[[], bool] | None = None,
     chroma_checker: Callable[[], bool] | None = None,
     tesseract_checker: Callable[[], bool] | None = None,
+    db_checker: Callable[[], bool] | None = None,
 ) -> HealthResponse:
     """
-    Perform independent health checks across all three subsystems.
-    Determines overall status ('ok' when all ready, 'degraded' if any fail).
+    Perform independent health checks across local dependencies.
+    Determines overall status ('ok' when ready, 'degraded' if any fail).
     Guarantees failure in one subsystem never prevents others from executing.
     """
     # 1. Ollama Check
@@ -137,8 +168,17 @@ def get_health_status(
         logger.warning("Unhandled exception during Tesseract health check: %s", exc)
         tesseract_ok = False
 
-    # Overall status: 'ok' if all dependencies are healthy, otherwise 'degraded'
-    overall_status = "ok" if (ollama_ok and chroma_ok and tesseract_ok) else "degraded"
+    # 4. SQLite Check (verify when explicitly supplied or initialized database exists)
+    db_ok = True
+    if db_checker is not None or settings.resolved_sqlite_path.is_file():
+        try:
+            db_ok = db_checker() if db_checker is not None else check_database_health()
+        except Exception as exc:
+            logger.warning("Unhandled exception during SQLite health check: %s", exc)
+            db_ok = False
+
+    # Overall status: 'ok' if all checked dependencies are healthy, otherwise 'degraded'
+    overall_status = "ok" if (ollama_ok and chroma_ok and tesseract_ok and db_ok) else "degraded"
 
     return HealthResponse(
         status=overall_status,
@@ -146,4 +186,33 @@ def get_health_status(
         chroma=bool(chroma_ok),
         tesseract=bool(tesseract_ok),
         version="1.0",
+    )
+
+
+def get_readiness_status(
+    ollama_checker: Callable[[], bool] | None = None,
+    chroma_checker: Callable[[], bool] | None = None,
+    tesseract_checker: Callable[[], bool] | None = None,
+    db_checker: Callable[[], bool] | None = None,
+) -> ReadinessResponse:
+    """Perform full operational readiness check including mandatory SQLite connectivity."""
+    try:
+        db_ok = db_checker() if db_checker is not None else check_database_health()
+    except Exception as exc:
+        logger.warning("Unhandled exception during SQLite readiness check: %s", exc)
+        db_ok = False
+
+    health = get_health_status(
+        ollama_checker=ollama_checker,
+        chroma_checker=chroma_checker,
+        tesseract_checker=tesseract_checker,
+        db_checker=lambda: db_ok,
+    )
+    return ReadinessResponse(
+        status="ok" if (health.status == "ok" and db_ok) else "degraded",
+        database=bool(db_ok),
+        ollama=health.ollama,
+        chroma=health.chroma,
+        tesseract=health.tesseract,
+        version=health.version,
     )

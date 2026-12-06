@@ -163,3 +163,55 @@ def test_chat_route_registered_in_router():
     assert "/chat" in paths
     assert "/documents" in paths
     assert "/documents/{document_id}" in paths
+    assert "/documents/{document_id}/file" in paths
+    assert "/conversations/{conversation_id}" in paths
+
+
+def test_get_conversation_history_chronological_and_continuation(db_session, monkeypatch):
+    from datetime import timedelta
+    from app.api.conversations import get_conversation_endpoint
+    from app.errors import AppError
+
+    doc = db_session.query(Document).first()
+    monkeypatch.setattr(chat_service, "retrieve_chunks", lambda **kwargs: [])
+
+    first = chat_service.process_chat(
+        ChatRequest(document_id=doc.document_id, question="Question 1?"),
+        db_session,
+    )
+    conv_id = first["conversation_id"]
+
+    # Insert an earlier backdated message to verify chronological sorting
+    earlier = Message(
+        message_id="msg_earliest",
+        conversation_id=conv_id,
+        role="user",
+        content_json={"question": "Earliest question"},
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    db_session.add(earlier)
+    db_session.commit()
+
+    # Continue the conversation via POST /chat
+    chat_service.process_chat(
+        ChatRequest(document_id=doc.document_id, question="Question 2?", conversation_id=conv_id),
+        db_session,
+    )
+
+    history = get_conversation_endpoint(conversation_id=conv_id, db=db_session)
+    assert history["conversation_id"] == conv_id
+    assert history["document_id"] == doc.document_id
+    assert history["document_source_name"] == "contract.pdf"
+    assert history["document_title"] == "Contract"
+    assert [m["role"] for m in history["messages"]] == ["user", "user", "assistant", "user", "assistant"]
+    assert history["messages"][0]["content"] == {"question": "Earliest question"}
+    assert history["messages"][1]["content"] == {"question": "Question 1?"}
+    assert history["messages"][3]["content"] == {"question": "Question 2?"}
+
+    with pytest.raises(AppError) as missing_exc:
+        get_conversation_endpoint(conversation_id="conv_missing", db=db_session)
+    assert missing_exc.value.code == "DOCUMENT_NOT_FOUND"
+
+    with pytest.raises(AppError) as blank_exc:
+        get_conversation_endpoint(conversation_id="   ", db=db_session)
+    assert blank_exc.value.code == "DOCUMENT_NOT_FOUND"
