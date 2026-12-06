@@ -69,7 +69,14 @@ def test_delete_nonfinal_duplicate_preserves_canonical_index_and_other_record(db
     assert file_b.exists()
 
 
-def test_delete_last_reference_keeps_recoverable_deleting_state_when_rag_unavailable(db_session):
+def test_delete_last_reference_keeps_recoverable_deleting_state_when_rag_unavailable(db_session, monkeypatch):
+    import app.rag as rag_mod
+
+    monkeypatch.setattr(
+        rag_mod,
+        "delete_content_index",
+        lambda _h: (_ for _ in ()).throw(NotImplementedError("RAG unavailable")),
+    )
     add_doc(db_session, "doc_a", "only-hash")
     with pytest.raises(AppError):
         delete_document("doc_a", db_session)
