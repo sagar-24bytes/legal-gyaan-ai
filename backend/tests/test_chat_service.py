@@ -215,3 +215,102 @@ def test_get_conversation_history_chronological_and_continuation(db_session, mon
     with pytest.raises(AppError) as blank_exc:
         get_conversation_endpoint(conversation_id="   ", db=db_session)
     assert blank_exc.value.code == "DOCUMENT_NOT_FOUND"
+
+
+def test_project_chunks_resolves_page_from_start_index_and_ignores_canonical_page(db_session):
+    """S-26: Project page from document.page_ranges + start_index; unmatched/missing -> None."""
+    doc = db_session.query(Document).first()
+    doc.page_ranges = [
+        {"start_char": 0, "end_char": 100, "page": 1},
+        {"start_char": 102, "end_char": 220, "page": 2},
+    ]
+    db_session.commit()
+
+    canonical = [
+        {"chunk_id": "c0", "document_id": "", "text": "Clause 1", "source_type": None, "source_name": None, "page": 99, "chunk_index": 0, "start_index": 10},
+        {"chunk_id": "c1", "document_id": "", "text": "Clause 2", "source_type": None, "source_name": None, "page": None, "chunk_index": 1, "start_index": 120},
+        {"chunk_id": "c2", "document_id": "", "text": "Clause 3", "source_type": None, "source_name": None, "page": None, "chunk_index": 2, "start_index": 500},
+        {"chunk_id": "c3", "document_id": "", "text": "Clause 4", "source_type": None, "source_name": None, "page": None, "chunk_index": 3, "start_index": None},
+    ]
+    projected = chat_service.project_chunks_to_document(canonical, doc)
+    assert [c.page for c in projected] == [1, 2, None, None]
+    assert all(c.document_id == doc.document_id for c in projected)
+    assert all(c.source_type == "pdf" for c in projected)
+    assert all(c.source_name == "contract.pdf" for c in projected)
+
+
+def test_identical_content_different_documents_produce_distinct_citations(db_session):
+    """S-26: Identical canonical chunks project different document-specific Citation metadata and pages."""
+    from app.answer.assembly import assemble_answer_response
+    from app.answer.graph_state import create_initial_state
+    from app.answer.schemas import Claim, GeneratedAnswer
+
+    doc_pdf = db_session.query(Document).first()
+    doc_pdf.page_ranges = [{"start_char": 0, "end_char": 120, "page": 3}]
+    doc_txt = Document(
+        document_id="doc_" + "b" * 32,
+        source_type="txt",
+        source_name="plain_copy.txt",
+        title="Plain Copy",
+        url=None,
+        num_pages=1,
+        num_chunks=1,
+        status="ready",
+        warnings=[],
+        page_ranges=[],
+        content_hash=doc_pdf.content_hash,
+        stored_path=None,
+        created_at=datetime.now(timezone.utc),
+    )
+    db_session.add(doc_txt)
+    db_session.commit()
+
+    canonical_chunk = {
+        "chunk_id": "shared_chunk_0000",
+        "document_id": "",
+        "text": "The tenant must pay rent on the first day of every month.",
+        "source_type": None,
+        "source_name": None,
+        "page": None,
+        "url": None,
+        "title": None,
+        "section_heading": "Rent",
+        "chunk_index": 0,
+        "start_index": 15,
+        "score": 0.95,
+    }
+
+    def _assemble_for(target_doc: Document):
+        projected = chat_service.project_chunks_to_document([canonical_chunk], target_doc)
+        state = create_initial_state("When is rent due?", projected)
+        claim = Claim(
+            text="Rent is due on the first day of each month.",
+            chunk_ids=["[C1]"],
+            supporting_quotes=["The tenant must pay rent on the first day of every month."],
+        )
+        state.claims = [claim]
+        state.generated_answer = GeneratedAnswer(claims=[claim], insufficient_evidence=False)
+        state.verification_results = [{
+            "claim_index": 0,
+            "is_valid": True,
+            "quote_results": [{
+                "alias": "[C1]",
+                "chunk_id": projected[0].chunk_id,
+                "is_valid": True,
+                "exact_source_quote": "The tenant must pay rent on the first day of every month.",
+            }],
+        }]
+        return assemble_answer_response(state)
+
+    ans_pdf = _assemble_for(doc_pdf)
+    ans_txt = _assemble_for(doc_txt)
+
+    assert len(ans_pdf.citations) == 1
+    assert ans_pdf.citations[0].source_type == "pdf"
+    assert ans_pdf.citations[0].source_name == "contract.pdf"
+    assert ans_pdf.citations[0].page == 3
+
+    assert len(ans_txt.citations) == 1
+    assert ans_txt.citations[0].source_type == "txt"
+    assert ans_txt.citations[0].source_name == "plain_copy.txt"
+    assert ans_txt.citations[0].page is None

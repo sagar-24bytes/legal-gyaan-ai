@@ -99,31 +99,101 @@ def generate_document_id() -> str:
     return f"doc_{uuid.uuid4().hex}"
 
 
-def _coerce_reservation(raw: DuplicateReservation | dict[str, Any] | None) -> DuplicateReservation:
-    """Validates and normalizes the reservation result from `find_duplicate_fn`."""
-    if raw is None:
-        return DuplicateReservation(reservation_status="NEW", content_ready=False)
-
-    if isinstance(raw, DuplicateReservation):
-        res = raw
-    elif isinstance(raw, dict):
-        res = DuplicateReservation(
-            reservation_status=raw["reservation_status"],
-            content_ready=bool(raw.get("content_ready", False)),
-            canonical_document_id=raw.get("canonical_document_id"),
-            canonical_chunk_count=raw.get("canonical_chunk_count"),
-        )
-    else:
-        raise TypeError(
-            f"find_duplicate_fn must return DuplicateReservation, dict, or None; got {type(raw).__name__}."
-        )
-
-    if res.reservation_status not in _VALID_RESERVATION_STATUSES:
+def _validate_reservation_fields(
+    reservation_status: Any,
+    content_ready: Any,
+    canonical_document_id: Any,
+    canonical_chunk_count: Any,
+) -> DuplicateReservation:
+    """Validates all fields of a reservation result without silent type coercion."""
+    if not isinstance(reservation_status, str) or reservation_status not in _VALID_RESERVATION_STATUSES:
         raise ValueError(
-            f"Invalid reservation_status '{res.reservation_status}'. "
+            f"Invalid reservation_status '{reservation_status}'. "
             f"Expected one of {_VALID_RESERVATION_STATUSES}."
         )
-    return res
+    if not isinstance(content_ready, bool):
+        raise TypeError(
+            f"Invalid content_ready: expected bool, got {type(content_ready).__name__}."
+        )
+    if canonical_document_id is not None and (
+        not isinstance(canonical_document_id, str) or not canonical_document_id.strip()
+    ):
+        raise TypeError("Invalid canonical_document_id: expected non-empty str or None.")
+    if canonical_chunk_count is not None and (
+        isinstance(canonical_chunk_count, bool)
+        or not isinstance(canonical_chunk_count, int)
+        or canonical_chunk_count < 0
+    ):
+        raise TypeError("Invalid canonical_chunk_count: expected non-negative int or None.")
+
+    # Consistency checks across reservation_status, content_ready, and canonical_chunk_count
+    if reservation_status == "NEW" and content_ready is not False:
+        raise ValueError("Contradictory reservation: 'NEW' cannot have content_ready=True.")
+    if reservation_status == "READY":
+        if content_ready is not True:
+            raise ValueError("Contradictory reservation: 'READY' must have content_ready=True.")
+        if canonical_chunk_count is not None and canonical_chunk_count < 1:
+            raise ValueError(
+                "Contradictory reservation: 'READY' cannot have canonical_chunk_count < 1."
+            )
+    if reservation_status in ("DELETING", "FAILED") and content_ready is not False:
+        raise ValueError(
+            f"Contradictory reservation: '{reservation_status}' cannot have content_ready=True."
+        )
+
+    return DuplicateReservation(
+        reservation_status=reservation_status,
+        content_ready=content_ready,
+        canonical_document_id=canonical_document_id,
+        canonical_chunk_count=canonical_chunk_count,
+    )
+
+
+def _coerce_reservation(raw: DuplicateReservation | dict[str, Any]) -> DuplicateReservation:
+    """Validates and normalizes an explicit reservation result from `find_duplicate_fn`."""
+    if raw is None:
+        raise TypeError(
+            "find_duplicate_fn must return an explicit DuplicateReservation or dict in reservation-managed mode; got None."
+        )
+
+    if isinstance(raw, DuplicateReservation):
+        return _validate_reservation_fields(
+            raw.reservation_status,
+            raw.content_ready,
+            raw.canonical_document_id,
+            raw.canonical_chunk_count,
+        )
+
+    if isinstance(raw, dict):
+        for required_key in ("reservation_status", "content_ready"):
+            if required_key not in raw:
+                raise ValueError(
+                    f"Reservation dictionary is missing required field '{required_key}'."
+                )
+        return _validate_reservation_fields(
+            raw["reservation_status"],
+            raw["content_ready"],
+            raw.get("canonical_document_id"),
+            raw.get("canonical_chunk_count"),
+        )
+
+    required_attrs = (
+        "reservation_status",
+        "content_ready",
+        "canonical_document_id",
+        "canonical_chunk_count",
+    )
+    if all(hasattr(raw, attr) for attr in required_attrs):
+        return _validate_reservation_fields(
+            getattr(raw, "reservation_status"),
+            getattr(raw, "content_ready"),
+            getattr(raw, "canonical_document_id"),
+            getattr(raw, "canonical_chunk_count"),
+        )
+
+    raise TypeError(
+        f"find_duplicate_fn must return a valid DuplicateReservation, dict, or None; got {type(raw).__name__}."
+    )
 
 
 def _safe_rollback_reservation(
@@ -251,7 +321,11 @@ def ingest_documents(
 
     # 3. Determine reservation state
     if find_duplicate_fn is not None:
-        reservation = _coerce_reservation(find_duplicate_fn(content_hash))
+        try:
+            reservation = _coerce_reservation(find_duplicate_fn(content_hash))
+        except Exception:
+            _safe_rollback_reservation(rollback_reservation_fn, document_id)
+            raise
     else:
         # Standalone canonical fallback (no DB reservation, not concurrency-safe)
         if hash_index_exists(content_hash, persist_directory=persist_directory):

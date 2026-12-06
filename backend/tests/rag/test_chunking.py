@@ -192,3 +192,68 @@ def test_deterministic_and_distinct_canonical_chunk_ids():
     assert all(cid.startswith(f"{HASH_A}_chunk_") for cid in ids_1)
     assert all(cid.startswith(f"{HASH_B}_chunk_") for cid in ids_diff)
     assert set(ids_1).isdisjoint(set(ids_diff))
+
+
+def test_real_loader_cross_format_pdf_txt_and_pymupdf_boundary(tmp_path):
+    """S-28: Actual load_pdf_file and load_txt_file cross-format determinism and PyMuPDF blank-line boundary."""
+    import fitz
+    from ingestion import compute_content_hash
+    from pdf_loader import load_pdf_file
+    from text_loader import load_txt_file
+
+    p1 = "Article 1: The landlord shall maintain the structural roof.\nTenant must pay rent on time."
+    p2 = "Article 2: Arbitration shall be seated in Bengaluru.\nGoverning law is Indian law."
+
+    pdf2_path = tmp_path / "two_page.pdf"
+    doc2 = fitz.open()
+    for text in (p1, p2):
+        page = doc2.new_page()
+        page.insert_text((40, 40), text, fontsize=10)
+    doc2.save(pdf2_path)
+    doc2.close()
+
+    pdf1_path = tmp_path / "one_page.pdf"
+    doc1 = fitz.open()
+    page1 = doc1.new_page()
+    page1.insert_text((40, 40), f"{p1}\n\n{p2}", fontsize=10)
+    doc1.save(pdf1_path)
+    doc1.close()
+
+    txt_para_path = tmp_path / "para.txt"
+    txt_para_path.write_text(f"{p1}\n\n{p2}", encoding="utf-8")
+
+    txt_single_nl_path = tmp_path / "single_nl.txt"
+    txt_single_nl_path.write_text(f"{p1}\n{p2}", encoding="utf-8")
+
+    d_pdf2, _ = load_pdf_file(pdf2_path)
+    d_pdf1, _ = load_pdf_file(pdf1_path)
+    d_txt_para, _ = load_txt_file(txt_para_path)
+    d_txt_single, _ = load_txt_file(txt_single_nl_path)
+    d_multi = [Document(page_content=p1), Document(page_content=p2)]
+
+    # 1. Multi-page PDF, TXT with paragraph break, and multi-Document input match identically
+    c_pdf2, r_pdf2 = canonicalize_documents(d_pdf2)
+    c_txt_para, r_txt_para = canonicalize_documents(d_txt_para)
+    c_multi, _ = canonicalize_documents(d_multi)
+    assert c_pdf2 == c_txt_para == c_multi
+    assert [r["page"] for r in r_pdf2] == [1, 2]
+    assert r_txt_para == []
+
+    h_pdf2 = compute_content_hash(d_pdf2)
+    h_txt_para = compute_content_hash(d_txt_para)
+    h_multi = compute_content_hash(d_multi)
+    assert h_pdf2 == h_txt_para == h_multi
+
+    chunks_pdf2 = chunk_documents(d_pdf2, content_hash=h_pdf2, chunk_size=120, chunk_overlap=20)
+    chunks_txt_para = chunk_documents(d_txt_para, content_hash=h_txt_para, chunk_size=120, chunk_overlap=20)
+    assert [c.page_content for c in chunks_pdf2] == [c.page_content for c in chunks_txt_para]
+    assert [c.metadata["chunk_id"] for c in chunks_pdf2] == [c.metadata["chunk_id"] for c in chunks_txt_para]
+    assert [c.metadata["start_index"] for c in chunks_pdf2] == [c.metadata["start_index"] for c in chunks_txt_para]
+
+    # 2. PyMuPDF intra-page extraction collapses blank lines (\n\n -> \n); matches equivalent single-\n TXT
+    c_pdf1, r_pdf1 = canonicalize_documents(d_pdf1)
+    c_txt_single, _ = canonicalize_documents(d_txt_single)
+    assert c_pdf1 == c_txt_single
+    assert [r["page"] for r in r_pdf1] == [1]
+    assert compute_content_hash(d_pdf1) == compute_content_hash(d_txt_single)
+    assert c_pdf1 != c_txt_para  # Paragraph breaks in TXT are preserved rather than deleted indiscriminately

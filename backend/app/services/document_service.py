@@ -473,6 +473,8 @@ def make_metadata_persister(
         num_pages = metadata_record.get("num_pages") or 0
         num_chunks = metadata_record.get("num_chunks") or 0
         record_warnings = metadata_record.get("warnings") or []
+        raw_page_ranges = metadata_record.get("page_ranges")
+        page_ranges = list(raw_page_ranges) if isinstance(raw_page_ranges, list) else []
 
         doc = Document(
             document_id=doc_id,
@@ -484,6 +486,7 @@ def make_metadata_persister(
             num_chunks=num_chunks,
             status="ready",
             warnings=accumulated_warnings + record_warnings,
+            page_ranges=page_ranges,
             content_hash=content_hash,
             stored_path=stored_path,
             created_at=datetime.now(timezone.utc),

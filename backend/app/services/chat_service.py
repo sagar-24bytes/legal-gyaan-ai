@@ -30,23 +30,51 @@ def _chunk_payload(chunk: Any) -> dict[str, Any]:
         key: getattr(chunk, key)
         for key in (
             "chunk_id", "document_id", "text", "source_type", "source_name",
-            "page", "url", "title", "section_heading", "chunk_index", "score",
+            "page", "url", "title", "section_heading", "chunk_index", "start_index", "score",
         )
         if hasattr(chunk, key)
     }
 
 
+def _resolve_page_for_offset(page_ranges: Any, start_index: Any) -> int | None:
+    """
+    Resolve the 1-based page number from document-specific page_ranges for a
+    chunk's canonical start_index. Returns None when no range matches.
+    """
+    if not isinstance(page_ranges, list) or start_index is None or isinstance(start_index, bool):
+        return None
+    try:
+        offset = int(start_index)
+    except (TypeError, ValueError):
+        return None
+
+    for entry in page_ranges:
+        if not isinstance(entry, dict):
+            continue
+        start_char = entry.get("start_char")
+        end_char = entry.get("end_char")
+        page = entry.get("page")
+        if start_char is None or end_char is None or page is None:
+            continue
+        if int(start_char) <= offset < int(end_char):
+            return int(page)
+    return None
+
+
 def project_chunks_to_document(chunks: list[Any], document: Document) -> list[RetrievedChunk]:
-    """Replace canonical retrieval's empty document ID with selected-record metadata."""
+    """Project selected document metadata and page ranges onto canonical retrieval chunks."""
     projected: list[RetrievedChunk] = []
+    doc_page_ranges = getattr(document, "page_ranges", None)
     for raw in chunks:
         payload = _chunk_payload(raw)
+        projected_page = _resolve_page_for_offset(doc_page_ranges, payload.get("start_index"))
         payload.update({
             "document_id": document.document_id,
             "source_type": document.source_type,
             "source_name": document.source_name,
             "url": document.url,
             "title": document.title,
+            "page": projected_page,
         })
         projected.append(RetrievedChunk.model_validate(payload))
     return projected

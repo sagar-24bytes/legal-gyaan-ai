@@ -117,6 +117,14 @@ class FakeCanonicalRAG:
                     _rollback()
                     raise AppError("INTERNAL_ERROR", "Canonical vector set is incomplete.")
 
+                doc_page_ranges = (
+                    [
+                        {"start_char": 0, "end_char": 72, "page": 1},
+                        {"start_char": 74, "end_char": 140, "page": 2},
+                    ]
+                    if source_type == "pdf"
+                    else []
+                )
                 persist_metadata_fn({
                     "document_id": new_doc_id,
                     "content_hash": content_hash,
@@ -124,8 +132,9 @@ class FakeCanonicalRAG:
                     "source_name": resolved_name,
                     "title": title,
                     "url": source_input if source_type == "url" else None,
-                    "num_pages": 1,
+                    "num_pages": 2 if source_type == "pdf" else 1,
                     "num_chunks": len(chunks),
+                    "page_ranges": doc_page_ranges,
                     "warnings": [],
                 })
                 return IngestResult(
@@ -145,20 +154,28 @@ class FakeCanonicalRAG:
                 {
                     "chunk_id": f"{content_hash}_chunk_{0:04d}",
                     "text": "The confidential term shall remain in effect for 24 months from signing.",
-                    "page": 1 if source_type == "pdf" else None,
                     "section_heading": "Term and Confidentiality",
                     "chunk_index": 0,
+                    "start_index": 0,
                     "score": 0.94,
                 },
                 {
                     "chunk_id": f"{content_hash}_chunk_{1:04d}",
                     "text": "Either party may terminate with 30 days prior written notice.",
-                    "page": 2 if source_type == "pdf" else None,
                     "section_heading": "Termination",
                     "chunk_index": 1,
+                    "start_index": 74,
                     "score": 0.87,
                 },
             ]
+            doc_page_ranges = (
+                [
+                    {"start_char": 0, "end_char": 72, "page": 1},
+                    {"start_char": 74, "end_char": 140, "page": 2},
+                ]
+                if source_type == "pdf"
+                else []
+            )
 
             if self.fail_during_indexing:
                 raise RuntimeError("Simulated ChromaDB indexing failure")
@@ -176,6 +193,7 @@ class FakeCanonicalRAG:
                     "url": source_input if source_type == "url" else None,
                     "num_pages": 2 if source_type == "pdf" else 1,
                     "num_chunks": len(created_chunks),
+                    "page_ranges": doc_page_ranges,
                     "warnings": [],
                 })
             except Exception:
@@ -210,13 +228,14 @@ class FakeCanonicalRAG:
                 chunk_id=c["chunk_id"],
                 document_id="",
                 text=c["text"],
-                source_type="text",
-                source_name="canonical_vector_placeholder",
-                page=c["page"],
+                source_type=None,
+                source_name=None,
+                page=None,
                 url=None,
                 title=None,
                 section_heading=c["section_heading"],
                 chunk_index=c["chunk_index"],
+                start_index=c["start_index"],
                 score=c["score"],
             )
             for c in chunks[:top_k]

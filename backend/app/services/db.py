@@ -101,6 +101,7 @@ class Document(Base):
     num_chunks = Column(Integer, nullable=False, default=0)
     status = Column(String(32), nullable=False, default="ready")
     warnings = Column(JSON, nullable=False, default=list)
+    page_ranges = Column(JSON, nullable=False, default=list)
     content_hash = Column(String(64), nullable=True, index=True)
     stored_path = Column(String(1024), nullable=True)
     created_at = Column(
@@ -246,6 +247,10 @@ def init_db(target_engine: Engine | None = None) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
 
     Base.metadata.create_all(bind=eng)
+    with eng.begin() as conn:
+        cols = {row[1] for row in conn.execute(sa.text("PRAGMA table_info(documents)"))}
+        if "page_ranges" not in cols:
+            conn.execute(sa.text("ALTER TABLE documents ADD COLUMN page_ranges JSON NOT NULL DEFAULT '[]'"))
     logger.info("SQLite database tables initialized successfully.")
 
 

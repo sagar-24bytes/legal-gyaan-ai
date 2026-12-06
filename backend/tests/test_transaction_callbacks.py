@@ -98,6 +98,7 @@ def test_01_documents_table_has_strictly_12_columns(temp_db_engine):
         "num_chunks",
         "status",
         "warnings",
+        "page_ranges",
         "content_hash",
         "stored_path",
         "created_at",
@@ -348,3 +349,73 @@ def test_12_validate_upload_accepts_valid_tiff(tmp_path):
         assert saved_path.suffix == ".tiff"
     finally:
         saved_path.unlink(missing_ok=True)
+
+
+def test_13_page_ranges_persisted_independently_and_rollback_safe(temp_db_engine):
+    """S-26: PDF page_ranges, TXT empty ranges, independent duplicate layouts, and rollback safety."""
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=temp_db_engine)
+    db = SessionFactory()
+    try:
+        shared_hash = "h" * 64
+        pdf_1_id = "doc_" + "1" * 32
+        txt_id = "doc_" + "2" * 32
+        pdf_2_id = "doc_" + "3" * 32
+
+        persister_pdf_1 = make_metadata_persister(db)
+        persister_pdf_1({
+            "document_id": pdf_1_id,
+            "content_hash": shared_hash,
+            "source_type": "pdf",
+            "source_name": "layout_v1.pdf",
+            "num_pages": 2,
+            "num_chunks": 2,
+            "page_ranges": [
+                {"start_char": 0, "end_char": 50, "page": 1},
+                {"start_char": 52, "end_char": 110, "page": 2},
+            ],
+        })
+
+        persister_txt = make_metadata_persister(db)
+        persister_txt({
+            "document_id": txt_id,
+            "content_hash": shared_hash,
+            "source_type": "txt",
+            "source_name": "plain.txt",
+            "num_pages": 1,
+            "num_chunks": 2,
+            "page_ranges": [],
+        })
+
+        persister_pdf_2 = make_metadata_persister(db)
+        persister_pdf_2({
+            "document_id": pdf_2_id,
+            "content_hash": shared_hash,
+            "source_type": "pdf",
+            "source_name": "layout_v2.pdf",
+            "num_pages": 1,
+            "num_chunks": 2,
+            "page_ranges": [{"start_char": 0, "end_char": 110, "page": 1}],
+        })
+
+        row_pdf_1 = db.query(Document).filter_by(document_id=pdf_1_id).one()
+        row_txt = db.query(Document).filter_by(document_id=txt_id).one()
+        row_pdf_2 = db.query(Document).filter_by(document_id=pdf_2_id).one()
+
+        assert [r["page"] for r in row_pdf_1.page_ranges] == [1, 2]
+        assert row_txt.page_ranges == []
+        assert row_pdf_2.page_ranges == [{"start_char": 0, "end_char": 110, "page": 1}]
+
+        # Metadata persistence failure (e.g. duplicate primary key) rolls back cleanly
+        with pytest.raises(AppError):
+            persister_pdf_1({
+                "document_id": pdf_1_id,
+                "content_hash": shared_hash,
+                "source_type": "pdf",
+                "source_name": "dup_pk.pdf",
+                "num_pages": 1,
+                "num_chunks": 1,
+                "page_ranges": [{"start_char": 0, "end_char": 10, "page": 1}],
+            })
+        assert db.query(Document).filter_by(content_hash=shared_hash).count() == 3
+    finally:
+        db.close()

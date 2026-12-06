@@ -391,3 +391,149 @@ def test_cross_format_pdf_and_txt_share_hash_chunk_ids_and_ready_duplicate():
         assert len(persisted_records) == 2
         assert [r["page"] for r in persisted_records[0]["page_ranges"]] == [1, 2]
         assert persisted_records[1]["page_ranges"] == []
+
+
+def test_reservation_coercion_cross_module_dict_and_malformed_rejection():
+    """S-28: Accepts cross-module reservation objects and dicts; rejects malformed/invalid ones before any writes."""
+    from dataclasses import dataclass
+    from app.services.document_service import DuplicateReservation as ServiceDuplicateReservation
+
+    @dataclass
+    class MissingFieldObj:
+        reservation_status: str = "NEW"
+
+    @dataclass
+    class BadTypedObj:
+        reservation_status: str = "READY"
+        content_ready: str = "yes"
+        canonical_document_id: str | None = None
+        canonical_chunk_count: int | None = 1
+
+    doc = Document(page_content="Reservation coercion test clause with sufficient characters for chunking.")
+    content_hash = compute_content_hash([doc])
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        persisted = []
+        # 1. Valid cross-module DuplicateReservation (from app.services.document_service)
+        res_service = ingest_documents(
+            [doc],
+            source_type="txt",
+            find_duplicate_fn=lambda _h: ServiceDuplicateReservation(
+                content_ready=False,
+                canonical_document_id=None,
+                canonical_chunk_count=0,
+                reservation_status="NEW",
+            ),
+            persist_metadata_fn=lambda rec: persisted.append(rec),
+            rollback_reservation_fn=lambda: None,
+            persist_directory=tmp_dir,
+        )
+        assert res_service.content_hash == content_hash
+        assert len(persisted) == 1
+
+        # 2. Valid dictionary reservation (READY)
+        res_dict = ingest_documents(
+            [doc],
+            source_type="txt",
+            find_duplicate_fn=lambda _h: {
+                "reservation_status": "READY",
+                "content_ready": True,
+                "canonical_document_id": res_service.document_id,
+                "canonical_chunk_count": res_service.num_chunks,
+            },
+            persist_metadata_fn=lambda rec: persisted.append(rec),
+            rollback_reservation_fn=lambda: None,
+            persist_directory=tmp_dir,
+        )
+        assert res_dict.is_duplicate is True
+        assert res_dict.duplicate_of == res_service.document_id
+        assert len(persisted) == 2
+
+    # 3-6. Malformed reservation responses must fail BEFORE any vector writes or metadata persistence
+    fresh_doc = Document(page_content="Malformed reservation test clause that must never be indexed.")
+    fresh_hash = compute_content_hash([fresh_doc])
+
+    malformed_cases = [
+        ({"content_ready": False}, ValueError),
+        ({"reservation_status": "NEW"}, ValueError),
+        ({"reservation_status": "PENDING", "content_ready": False}, ValueError),
+        ({"reservation_status": "NEW", "content_ready": "yes"}, TypeError),
+        ({"reservation_status": "READY", "content_ready": True, "canonical_chunk_count": "two"}, TypeError),
+        ({"reservation_status": "READY", "content_ready": True, "canonical_chunk_count": True}, TypeError),
+        ({"reservation_status": "READY", "content_ready": True, "canonical_document_id": 123}, TypeError),
+        (MissingFieldObj(), TypeError),
+        (BadTypedObj(), TypeError),
+        ("NEW", TypeError),
+    ]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        for bad_return, expected_exc in malformed_cases:
+            persisted_bad = []
+            with pytest.raises(expected_exc):
+                ingest_documents(
+                    [fresh_doc],
+                    source_type="txt",
+                    find_duplicate_fn=lambda _h, val=bad_return: val,
+                    persist_metadata_fn=lambda rec, buf=persisted_bad: buf.append(rec),
+                    rollback_reservation_fn=lambda: None,
+                    persist_directory=tmp_dir,
+                )
+            assert persisted_bad == []
+            assert hash_index_exists(fresh_hash, persist_directory=tmp_dir) is False
+
+
+def test_reservation_mode_rejects_none_and_contradictory_states_with_rollback_while_standalone_works():
+    """S-28A: Reservation-managed mode rejects None & contradictory states and invokes rollback; standalone works."""
+    standalone_doc = Document(page_content="Standalone mode ingestion clause with sufficient length.")
+    managed_doc = Document(page_content="Managed mode rejection clause that must never be indexed.")
+    managed_hash = compute_content_hash([managed_doc])
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        # 1. Standalone mode (all 3 callbacks omitted) still works
+        standalone_res = ingest_documents(
+            [standalone_doc],
+            source_type="txt",
+            persist_directory=tmp_dir,
+        )
+        assert standalone_res.success is True
+        assert hash_index_exists(standalone_res.content_hash, persist_directory=tmp_dir) is True
+
+        # 2. Reservation-managed mode rejects None + invokes rollback_reservation_fn
+        rollbacks = []
+        persisted = []
+        with pytest.raises(TypeError, match="got None"):
+            ingest_documents(
+                [managed_doc],
+                source_type="txt",
+                find_duplicate_fn=lambda _h: None,
+                persist_metadata_fn=lambda rec: persisted.append(rec),
+                rollback_reservation_fn=lambda: rollbacks.append("rolled_back"),
+                persist_directory=tmp_dir,
+            )
+        assert rollbacks == ["rolled_back"]
+        assert persisted == []
+        assert hash_index_exists(managed_hash, persist_directory=tmp_dir) is False
+
+        # 3. Contradictory state combinations raise ValueError, invoke rollback, and write no vectors
+        contradictory_cases = [
+            DuplicateReservation(reservation_status="NEW", content_ready=True),
+            DuplicateReservation(reservation_status="READY", content_ready=False),
+            DuplicateReservation(reservation_status="READY", content_ready=True, canonical_chunk_count=0),
+            DuplicateReservation(reservation_status="DELETING", content_ready=True),
+            DuplicateReservation(reservation_status="FAILED", content_ready=True),
+        ]
+        for bad_res in contradictory_cases:
+            case_rollbacks = []
+            case_persisted = []
+            with pytest.raises(ValueError, match="Contradictory reservation"):
+                ingest_documents(
+                    [managed_doc],
+                    source_type="txt",
+                    find_duplicate_fn=lambda _h, val=bad_res: val,
+                    persist_metadata_fn=lambda rec, buf=case_persisted: buf.append(rec),
+                    rollback_reservation_fn=lambda buf=case_rollbacks: buf.append(True),
+                    persist_directory=tmp_dir,
+                )
+            assert case_rollbacks == [True]
+            assert case_persisted == []
+            assert hash_index_exists(managed_hash, persist_directory=tmp_dir) is False
