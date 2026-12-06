@@ -316,3 +316,71 @@ def test_13_chroma_health_does_not_create_missing_dir_and_database_check_works(t
         assert callable(readiness_check)
     finally:
         eng.dispose()
+
+
+def test_14_chroma_uses_resolved_path_and_readonly_sqlite_health(tmp_path, monkeypatch):
+    from app import config as config_mod
+    from app.api.health import readiness_check
+    from app.services.db import Base, create_db_engine
+    from app.services.health import check_database_health, get_readiness_status
+
+    chroma_dir = tmp_path / "chroma_store"
+    chroma_dir.mkdir()
+    captured_paths: list[str] = []
+
+    class FakeClient:
+        def __init__(self, path: str):
+            captured_paths.append(path)
+
+        def heartbeat(self) -> int:
+            return 12345
+
+    monkeypatch.chdir(config_mod._BACKEND_ROOT)
+    monkeypatch.setattr(settings, "CHROMA_DIR", str(chroma_dir))
+    with patch("app.services.health.chromadb.PersistentClient", side_effect=FakeClient):
+        assert check_chroma_health() is True
+    assert captured_paths == [str(chroma_dir.resolve())]
+    assert list(chroma_dir.iterdir()) == []
+
+    # Relative SQLITE_PATH override missing on disk returns False without creating file
+    missing_rel_db = tmp_path / "never_created" / "app.db"
+    monkeypatch.setattr(settings, "SQLITE_PATH", str(missing_rel_db))
+    assert check_database_health() is False
+    assert not missing_rel_db.exists()
+    assert not missing_rel_db.parent.exists()
+
+    # Valid SQLite file succeeds via read-only SELECT 1 without mutating mtime/content
+    real_db = tmp_path / "valid.db"
+    eng = create_db_engine(str(real_db))
+    Base.metadata.create_all(eng)
+    eng.dispose()
+    before_bytes = real_db.read_bytes()
+    monkeypatch.setattr(settings, "SQLITE_PATH", str(real_db))
+    assert check_database_health() is True
+    assert real_db.read_bytes() == before_bytes
+
+    # Corrupt file fails read-only SQLite SELECT 1 cleanly
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not-a-sqlite-database")
+    monkeypatch.setattr(settings, "SQLITE_PATH", str(corrupt_db))
+    assert check_database_health() is False
+
+    # Verify /health keeps frozen 5-key contract while /health/ready reports database field
+    with patch("app.services.health.check_ollama_health", return_value=True), \
+         patch("app.services.health.check_chroma_health", return_value=True), \
+         patch("app.services.health.check_tesseract_health", return_value=True):
+        h = health_check()
+        assert set(h.model_dump().keys()) == {"status", "ollama", "chroma", "tesseract", "version"}
+        assert h.status == "degraded"
+
+        r = readiness_check()
+        assert set(r.model_dump().keys()) == {"status", "database", "ollama", "chroma", "tesseract", "version"}
+        assert r.database is False
+        assert r.status == "degraded"
+
+    assert get_readiness_status(
+        ollama_checker=lambda: True,
+        chroma_checker=lambda: True,
+        tesseract_checker=lambda: True,
+        db_checker=lambda: True,
+    ).status == "ok"

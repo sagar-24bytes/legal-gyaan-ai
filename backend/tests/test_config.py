@@ -135,3 +135,83 @@ def test_14_get_settings_singleton():
     s2 = get_settings()
     assert s1 is s2
     assert s1 is settings
+
+
+def test_15_env_example_matches_settings_storage_defaults():
+    """Verify .env.example storage paths align cleanly with Settings defaults."""
+    from pathlib import Path
+
+    repo_root = settings.repo_root
+    env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
+    parsed: dict[str, str] = {}
+    for line in env_example.splitlines():
+        clean = line.strip()
+        if clean and not clean.startswith("#") and "=" in clean:
+            k, v = clean.split("=", 1)
+            parsed[k.strip()] = v.strip()
+
+    assert parsed["DATA_DIR"] == settings.DATA_DIR
+    assert parsed["CHROMA_DIR"] == settings.CHROMA_DIR
+    assert parsed["SQLITE_PATH"] == settings.SQLITE_PATH
+    assert parsed["UPLOAD_DIR"] == settings.UPLOAD_DIR
+    assert parsed["ACCESS_TOKEN"] == settings.ACCESS_TOKEN
+    assert int(parsed["RATE_LIMIT_PER_MIN"]) == settings.RATE_LIMIT_PER_MIN
+    assert float(parsed["LLM_SEMAPHORE_TIMEOUT_S"]) == settings.LLM_SEMAPHORE_TIMEOUT_S
+    assert isinstance(repo_root, Path)
+
+
+def test_16_env_file_discovery_independent_of_cwd_and_preserves_precedence(tmp_path, monkeypatch):
+    """Verify Settings anchors .env files absolutely and preserves env var > backend/.env > root .env."""
+    from pathlib import Path
+    from app import config as config_mod
+
+    configured_env_files = Settings.model_config["env_file"]
+    assert isinstance(configured_env_files, tuple)
+    for entry in configured_env_files:
+        assert Path(entry).is_absolute()
+    assert str(config_mod._REPO_ROOT / ".env") in configured_env_files
+    assert str(config_mod._BACKEND_ROOT / ".env") in configured_env_files
+
+    fake_root = tmp_path / "repo"
+    fake_backend = fake_root / "backend"
+    elsewhere = tmp_path / "other"
+    fake_backend.mkdir(parents=True)
+    elsewhere.mkdir()
+
+    (fake_root / ".env").write_text("TOP_K=7\nOLLAMA_MODEL=from-root\n", encoding="utf-8")
+    (fake_backend / ".env").write_text("TOP_K=9\n", encoding="utf-8")
+
+    class IsolatedSettings(Settings):
+        model_config = {
+            **Settings.model_config,
+            "env_file": (str(fake_root / ".env"), str(fake_backend / ".env")),
+        }
+
+    for workdir in (fake_root, fake_backend, elsewhere):
+        monkeypatch.chdir(workdir)
+        monkeypatch.delenv("TOP_K", raising=False)
+        monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+        loaded = IsolatedSettings()
+        assert loaded.TOP_K == 9
+        assert loaded.OLLAMA_MODEL == "from-root"
+
+        monkeypatch.setenv("TOP_K", "12")
+        overridden = IsolatedSettings()
+        assert overridden.TOP_K == 12
+
+
+def test_17_resolved_paths_identical_from_repo_root_and_backend_dir(monkeypatch):
+    """Verify SQLite and Chroma resolved paths stay anchored to repo root across CWDs."""
+    from app import config as config_mod
+
+    monkeypatch.chdir(config_mod._REPO_ROOT)
+    root_sqlite = settings.resolved_sqlite_path
+    root_chroma = settings.resolved_chroma_dir
+    root_data = settings.resolved_data_dir
+
+    monkeypatch.chdir(config_mod._BACKEND_ROOT)
+    assert settings.resolved_sqlite_path == root_sqlite
+    assert settings.resolved_chroma_dir == root_chroma
+    assert settings.resolved_data_dir == root_data
+    assert "backend\\backend" not in str(root_sqlite)
+    assert "backend/backend" not in str(root_sqlite)

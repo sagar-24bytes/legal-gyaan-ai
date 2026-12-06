@@ -23,7 +23,6 @@ class Settings(BaseSettings):
         env_file=(
             str(_REPO_ROOT / ".env"),
             str(_BACKEND_ROOT / ".env"),
-            ".env",
         ),
         env_file_encoding="utf-8",
         extra="ignore",

@@ -20,6 +20,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from typing import Callable
 from pydantic import BaseModel, Field
 
@@ -78,19 +79,39 @@ def check_ollama_health(
 
 
 def check_database_health(target_engine: Engine | None = None) -> bool:
-    """Verify SQLite database connectivity via SELECT 1 without creating missing files."""
+    """Verify read-only SQLite connectivity via SELECT 1 without creating or mutating files."""
+    conn: sqlite3.Connection | None = None
     try:
-        eng = target_engine or default_db_engine
-        db_file = eng.url.database
-        if db_file and db_file != ":memory:" and not Path(db_file).is_file():
-            logger.warning("SQLite database file does not exist at '%s'", db_file)
+        if target_engine is not None:
+            db_file = target_engine.url.database
+            if db_file and db_file != ":memory:":
+                db_path = Path(db_file).resolve()
+                if not db_path.is_file():
+                    logger.warning("SQLite database file does not exist at '%s'", db_path)
+                    return False
+                conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+                conn.execute("SELECT 1").fetchone()
+                return True
+            with target_engine.connect() as sa_conn:
+                sa_conn.execute(sa.text("SELECT 1"))
+            return True
+
+        db_path = settings.resolved_sqlite_path
+        if not db_path.is_file():
+            logger.warning("SQLite database file does not exist at '%s'", db_path)
             return False
-        with eng.connect() as conn:
-            conn.execute(sa.text("SELECT 1"))
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        conn.execute("SELECT 1").fetchone()
         return True
     except Exception as exc:
         logger.warning("SQLite database health check failed: %s", exc)
         return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def check_chroma_health(chroma_dir: str | None = None) -> bool:
@@ -100,7 +121,7 @@ def check_chroma_health(chroma_dir: str | None = None) -> bool:
     """
     try:
         path_obj = (
-            Path(chroma_dir).expanduser().resolve()
+            settings._resolve_storage_path(chroma_dir)
             if chroma_dir
             else settings.resolved_chroma_dir
         )
