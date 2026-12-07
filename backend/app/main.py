@@ -44,6 +44,30 @@ from app.services.security import (
 logger = logging.getLogger("legal_gyaan_ai")
 
 
+def configure_logging() -> logging.Logger:
+    """Configure application logging idempotently without duplicating handlers."""
+    root_logger = logging.getLogger()
+    if not getattr(logger, "_configured", False):
+        if not root_logger.handlers and not logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+            )
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+        logger._configured = True  # type: ignore[attr-defined]
+    return logger
+
+
+def _get_request_id(request: Request) -> str:
+    """Return a caller or state request ID without inspecting sensitive auth headers."""
+    state_id = getattr(getattr(request, "state", None), "request_id", None)
+    if state_id:
+        return str(state_id)
+    header_id = request.headers.get("X-Request-ID")
+    return header_id.strip()[:64] if isinstance(header_id, str) and header_id.strip() else "-"
+
+
 def init_storage_directories() -> None:
     """Ensure local directories exist."""
     settings.resolved_data_dir.mkdir(parents=True, exist_ok=True)
@@ -57,12 +81,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Application lifespan context manager for startup and shutdown events.
     Ensures local storage directories exist without eager initialization of heavy models.
     """
-    # 1. Startup: configure logging if unconfigured, ensure local directories & database
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-        )
+    # 1. Startup: configure logging once, validate security, ensure directories & database
+    configure_logging()
     logger.info("Initializing Legal Gyaan AI application...")
     validate_production_security()
     init_storage_directories()
@@ -81,6 +101,7 @@ def create_app() -> FastAPI:
     Application factory for Legal Gyaan AI.
     Configures metadata, CORS, standard exception handlers, and API routers.
     """
+    configure_logging()
     validate_production_security()
 
     application = FastAPI(
@@ -119,10 +140,11 @@ def create_app() -> FastAPI:
     def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
         """Handler for known application domain errors returning frozen envelope."""
         logger.warning(
-            "Application error [%s]: %s (path=%s)",
-            exc.code,
-            exc.message,
+            "Application error (operation=%s %s, request_id=%s, category=%s)",
+            request.method,
             request.url.path,
+            _get_request_id(request),
+            exc.code,
         )
         return JSONResponse(
             status_code=exc.status_code,
@@ -133,9 +155,10 @@ def create_app() -> FastAPI:
     def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         """Handler for request validation errors returning frozen error envelope."""
         logger.warning(
-            "Request validation error on path '%s': %s",
+            "Validation error (operation=%s %s, request_id=%s, category=RequestValidationError)",
+            request.method,
             request.url.path,
-            exc,
+            _get_request_id(request),
         )
         # Determine appropriate error code based on validation context
         err_str = str(exc).lower()
@@ -158,10 +181,11 @@ def create_app() -> FastAPI:
     def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
         """Handler for standard FastAPI HTTPExceptions."""
         logger.warning(
-            "HTTP exception on path '%s' (%d): %s",
+            "HTTP exception (operation=%s %s, request_id=%s, category=HTTP_%d)",
+            request.method,
             request.url.path,
+            _get_request_id(request),
             exc.status_code,
-            exc.detail,
         )
         if isinstance(exc.detail, str) and exc.detail in FROZEN_ERROR_CODES:
             code = exc.detail
@@ -180,7 +204,10 @@ def create_app() -> FastAPI:
                 503: "LLM_UNAVAILABLE",
             }
             code = status_map.get(exc.status_code, "INTERNAL_ERROR")
-            msg = str(exc.detail) if isinstance(exc.detail, str) and exc.detail else get_default_message(code)
+            if exc.status_code >= 500:
+                msg = get_default_message(code)
+            else:
+                msg = str(exc.detail) if isinstance(exc.detail, str) and exc.detail else get_default_message(code)
 
         return JSONResponse(
             status_code=exc.status_code,
@@ -198,8 +225,10 @@ def create_app() -> FastAPI:
         Logs full traceback on server side only.
         """
         logger.exception(
-            "Unhandled server exception on path '%s' (%s): %s",
+            "Unhandled server exception (operation=%s %s, request_id=%s, category=%s): %s",
+            request.method,
             request.url.path,
+            _get_request_id(request),
             type(exc).__name__,
             exc,
             exc_info=exc,

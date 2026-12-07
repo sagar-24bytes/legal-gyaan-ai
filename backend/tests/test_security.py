@@ -116,8 +116,69 @@ def test_production_startup_rejects_default_or_insecure_token_without_exposing_s
             assert bad_secret not in caplog.text
 
     monkeypatch.setattr(settings, "ACCESS_TOKEN", "prod-9f8e7d6c5b4a3210-strong-token")
+    monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "https://legal-gyaan.vercel.app")
     prod_app = create_app()
     assert prod_app.title == "Legal Gyaan AI API"
+
+
+def test_production_rejects_unsafe_ollama_urls_and_allows_loopback(monkeypatch):
+    from app.answer.model import check_llm_ready
+
+    for valid_url in (
+        "http://localhost:11434",
+        "http://127.0.0.1:11434",
+        "http://[::1]:11434",
+        "https://127.0.0.1:11434",
+    ):
+        assert security.is_loopback_ollama_url(valid_url) is True
+
+    for unsafe_url in (
+        "",
+        "not-a-url",
+        "ftp://localhost:11434",
+        "http://user:pass@localhost:11434",
+        "http://0.0.0.0:11434",
+        "http://192.168.1.50:11434",
+        "https://ollama.example.com",
+    ):
+        assert security.is_loopback_ollama_url(unsafe_url) is False
+
+    # Invalid URL configuration never calls httpx or raises raw URL text to callers
+    assert check_llm_ready(base_url="http://user:pass@localhost:11434") is False
+    assert check_llm_ready(base_url="ftp://localhost:11434") is False
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "ACCESS_TOKEN", "prod-9f8e7d6c5b4a3210-strong-token")
+    monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "https://legal-gyaan.vercel.app")
+
+    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://192.168.1.50:11434")
+    with pytest.raises(RuntimeError, match="OLLAMA_BASE_URL"):
+        create_app()
+
+    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    assert create_app().title == "Legal Gyaan AI API"
+
+
+def test_production_rejects_wildcard_or_placeholder_cors_and_accepts_valid_origins(monkeypatch):
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "ACCESS_TOKEN", "prod-9f8e7d6c5b4a3210-strong-token")
+    monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+
+    for bad_cors in (
+        "",
+        "   ",
+        "*",
+        "http://localhost:5173,*",
+        "https://your-app.vercel.app",
+        "http://localhost:5173,https://your-app.vercel.app",
+        "ftp://app.example.org",
+    ):
+        monkeypatch.setattr(settings, "ALLOWED_ORIGINS", bad_cors)
+        with pytest.raises(RuntimeError, match="ALLOWED_ORIGINS|CORS"):
+            create_app()
+
+    monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "https://legal-gyaan.vercel.app,http://localhost:5173")
+    assert create_app().title == "Legal Gyaan AI API"
 
 
 def test_cors_and_rate_limit_middleware_ordering():
@@ -342,12 +403,14 @@ def test_llm_semaphore_rejects_concurrent_request_with_busy_and_releases_on_erro
             release.set()
             holder.join(timeout=2.0)
 
-        # After release, even if graph raises, semaphore is released cleanly
-        with pytest.raises(RuntimeError, match="simulated graph crash"):
+        # After release, even if graph raises unexpected error, API gets sanitized INTERNAL_ERROR and semaphore releases
+        with pytest.raises(AppError) as internal_exc:
             chat_service.process_chat(
                 ChatRequest(document_id="doc_" + "b" * 32, question="How long is confidentiality?"),
                 db,
             )
+        assert internal_exc.value.code == "INTERNAL_ERROR"
+        assert "simulated graph crash" not in internal_exc.value.message
 
         with security.acquire_llm_slot(timeout_s=0.1):
             pass
@@ -392,3 +455,150 @@ def test_ingestion_catchall_sanitizes_internal_exception_details(tmp_path, monke
     finally:
         db.close()
         engine.dispose()
+
+
+def _drive_coro(coro):
+    try:
+        coro.send(None)
+    except StopIteration:
+        return
+    raise AssertionError("Expected synchronous coroutine completion inside test")
+
+
+def test_exception_handlers_sanitize_internal_details_and_log_structured_context(caplog):
+    from fastapi import HTTPException
+    from app.errors import ERROR_CATALOGUE
+
+    handler_http = app.exception_handlers[HTTPException]
+    req = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/chat",
+        "headers": [(b"x-request-id", b"req-12345"), (b"x-access-token", b"top-secret-header")],
+        "client": ("127.0.0.1", 1234),
+        "app": app,
+    })
+    secret_sql = "SELECT * FROM documents WHERE path='C:/secret/app.db'"
+    with caplog.at_level(logging.WARNING):
+        resp_500 = handler_http(req, HTTPException(status_code=500, detail=secret_sql))
+    body_500 = json.loads(resp_500.body.decode("utf-8"))
+    assert resp_500.status_code == 500
+    assert body_500 == {
+        "error": {
+            "code": "INTERNAL_ERROR",
+            "message": ERROR_CATALOGUE["INTERNAL_ERROR"]["message"],
+        }
+    }
+    assert secret_sql not in resp_500.body.decode("utf-8")
+    assert "operation=POST /chat" in caplog.text
+    assert "request_id=req-12345" in caplog.text
+    assert "category=HTTP_500" in caplog.text
+    assert "top-secret-header" not in caplog.text
+
+
+def test_url_and_chat_error_sanitization(monkeypatch):
+    from app.services import document_service
+
+    # DNS failure must not return internal OS exception strings
+    def boom_dns(*args, **kwargs):
+        raise RuntimeError("socket error C:/internal/hosts unreachable")
+
+    monkeypatch.setattr(document_service.socket, "getaddrinfo", boom_dns)
+    with pytest.raises(AppError) as dns_exc:
+        document_service.validate_url_safety("https://public.example.org/doc")
+    assert dns_exc.value.code == "URL_FETCH_FAILED"
+    assert "C:/internal/hosts" not in dns_exc.value.message
+
+    # Chat LLM_UNAVAILABLE error raised inside graph is sanitized at API boundary
+    engine = create_db_engine(":memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = factory()
+    try:
+        db.add(Document(
+            document_id="doc_" + "d" * 32,
+            source_type="pdf",
+            source_name="safe.pdf",
+            title="Safe",
+            url=None,
+            num_pages=1,
+            num_chunks=1,
+            status="ready",
+            warnings=[],
+            content_hash="hash-safe",
+            stored_path=None,
+            created_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+        monkeypatch.setattr(chat_service, "retrieve_chunks", lambda **kwargs: [{
+            "chunk_id": "chunk-safe",
+            "document_id": "",
+            "text": "Governing law is India.",
+            "source_type": "text",
+            "source_name": "canonical",
+            "page": 1,
+            "url": None,
+            "title": None,
+            "section_heading": None,
+            "chunk_index": 0,
+            "score": 0.9,
+        }])
+        model_mod = types.ModuleType("app.answer.model")
+        model_mod.check_llm_ready = lambda: True
+        graph_mod = types.ModuleType("app.answer.graph")
+
+        def llm_secret_error(question, chunks):
+            raise AppError("LLM_UNAVAILABLE", "Failed reaching http://10.0.0.5:11434/api/chat with secret")
+
+        graph_mod.run_answer_graph = llm_secret_error
+        monkeypatch.setitem(sys.modules, "app.answer.model", model_mod)
+        monkeypatch.setitem(sys.modules, "app.answer.graph", graph_mod)
+
+        with pytest.raises(AppError) as llm_exc:
+            chat_service.process_chat(
+                ChatRequest(document_id="doc_" + "d" * 32, question="What is governing law?"),
+                db,
+            )
+        assert llm_exc.value.code == "LLM_UNAVAILABLE"
+        assert "10.0.0.5" not in llm_exc.value.message
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_logging_does_not_duplicate_handlers_and_lifespan_disposes_engine(tmp_path, monkeypatch):
+    from sqlalchemy import text
+    from app import main as main_mod
+    from app.services import db as db_mod
+
+    app_logger = logging.getLogger("legal_gyaan_ai")
+    before_handlers = len(app_logger.handlers)
+    main_mod.configure_logging()
+    main_mod.configure_logging()
+    assert len(app_logger.handlers) == before_handlers
+
+    monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "data" / "uploads"))
+    monkeypatch.setattr(settings, "CHROMA_DIR", str(tmp_path / "data" / "chroma"))
+
+    test_eng = create_db_engine(str(tmp_path / "data" / "app.db"))
+    monkeypatch.setattr(main_mod, "engine", test_eng)
+    monkeypatch.setattr(main_mod, "init_db", lambda: db_mod.init_db(test_eng))
+
+    dispose_calls: list[bool] = []
+    orig_dispose = test_eng.dispose
+    monkeypatch.setattr(test_eng, "dispose", lambda: (dispose_calls.append(True), orig_dispose())[1])
+
+    # Repeated app creation & lifespan start/shutdown remain safe and dispose engine
+    for _ in range(2):
+        fresh = create_app()
+        cm = main_mod.lifespan(fresh)
+        _drive_coro(cm.__aenter__())
+        _drive_coro(cm.__aexit__(None, None, None))
+
+    assert len(dispose_calls) == 2
+    assert len(app_logger.handlers) == before_handlers
+    # Engine can still execute queries cleanly after disposal
+    with test_eng.connect() as conn:
+        assert conn.execute(text("SELECT 1")).scalar() == 1
+    test_eng.dispose()

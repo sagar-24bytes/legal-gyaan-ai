@@ -11,10 +11,12 @@ Provides:
 """
 
 from contextlib import contextmanager
+import ipaddress
 import logging
 import secrets
 import threading
 from typing import Any, Iterator
+import urllib.parse
 
 from fastapi import Header, Request
 from fastapi.responses import JSONResponse
@@ -39,9 +41,75 @@ INSECURE_PLACEHOLDER_TOKENS = frozenset({
     "insecure",
 })
 
+PLACEHOLDER_CORS_TOKENS = (
+    "your-app.vercel.app",
+    "example.com",
+    "placeholder",
+    "replace-with",
+)
+
+
+def is_loopback_ollama_url(raw_url: str) -> bool:
+    """Return True only when raw_url is a valid HTTP(S) loopback URL without embedded credentials."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+    except ValueError:
+        return False
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+
+    host_lower = hostname.lower()
+    if host_lower == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host_lower).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_cors_origins_for_production(origins: list[str]) -> None:
+    """Reject empty, wildcard, malformed, or placeholder CORS origins in production."""
+    if not origins:
+        logger.error("Startup aborted: ALLOWED_ORIGINS must not be empty in APP_ENV=production.")
+        raise RuntimeError("Invalid configuration for APP_ENV=production: ALLOWED_ORIGINS is empty.")
+
+    for origin in origins:
+        cleaned = origin.strip()
+        lowered = cleaned.lower()
+        if "*" in cleaned or lowered == "null":
+            logger.error("Startup aborted: wildcard or null CORS origin rejected in APP_ENV=production.")
+            raise RuntimeError(
+                "Invalid configuration for APP_ENV=production: wildcard CORS origins are not allowed."
+            )
+        if any(marker in lowered for marker in PLACEHOLDER_CORS_TOKENS):
+            logger.error("Startup aborted: placeholder CORS origin rejected in APP_ENV=production.")
+            raise RuntimeError(
+                "Invalid configuration for APP_ENV=production: placeholder CORS origins are not allowed."
+            )
+        try:
+            parsed = urllib.parse.urlparse(cleaned)
+        except ValueError as exc:
+            logger.error("Startup aborted: malformed CORS origin in APP_ENV=production.")
+            raise RuntimeError(
+                "Invalid configuration for APP_ENV=production: invalid CORS origin format."
+            ) from exc
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+            logger.error("Startup aborted: non-HTTP(S) CORS origin rejected in APP_ENV=production.")
+            raise RuntimeError(
+                "Invalid configuration for APP_ENV=production: CORS origins must be clean http(s) origins."
+            )
+
 
 def validate_production_security(config: Any | None = None) -> None:
-    """Fail closed at startup if APP_ENV=production uses a missing or insecure ACCESS_TOKEN."""
+    """Fail closed at startup if APP_ENV=production uses insecure token, Ollama URL, or CORS config."""
     cfg = config or settings
     app_env = str(getattr(cfg, "APP_ENV", "development") or "").strip().lower()
     if app_env != "production":
@@ -60,6 +128,21 @@ def validate_production_security(config: Any | None = None) -> None:
         raise RuntimeError(
             "Invalid configuration for APP_ENV=production: ACCESS_TOKEN must be set to a non-default secret."
         )
+
+    ollama_url = getattr(cfg, "OLLAMA_BASE_URL", "")
+    if not is_loopback_ollama_url(ollama_url):
+        logger.error(
+            "Startup aborted: non-loopback OLLAMA_BASE_URL rejected while APP_ENV=production."
+        )
+        raise RuntimeError(
+            "Invalid configuration for APP_ENV=production: OLLAMA_BASE_URL must target a local loopback address."
+        )
+
+    origins = getattr(cfg, "allowed_origins_list", None)
+    if origins is None:
+        raw_origins = str(getattr(cfg, "ALLOWED_ORIGINS", "") or "")
+        origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    validate_cors_origins_for_production(list(origins))
 
 
 def verify_access_token(

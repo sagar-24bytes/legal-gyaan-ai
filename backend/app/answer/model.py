@@ -9,6 +9,7 @@ import logging
 import sys
 from pathlib import Path
 from typing import Any, Type
+import urllib.parse
 
 # Ensure 'backend' directory is in sys.path
 _backend_dir = str(Path(__file__).resolve().parent.parent.parent)
@@ -112,8 +113,18 @@ def check_llm_ready(
     - Returns False safely on timeout, connection refusal, or missing model.
     - Returns True only when both the service and target model are ready.
     """
-    url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
+    url = (base_url or settings.OLLAMA_BASE_URL).strip().rstrip("/")
     target_model = (model_name or settings.OLLAMA_MODEL).strip().lower()
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        logger.warning("Ollama readiness check rejected malformed base URL configuration.")
+        return False
+
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        logger.warning("Ollama readiness check rejected invalid base URL configuration.")
+        return False
 
     try:
         # Query local Ollama tag API

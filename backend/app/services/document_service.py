@@ -32,7 +32,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.errors import AppError
+from app.errors import AppError, get_default_message
 from app.rag import ingest_source
 from app.schemas.api import TextIngestRequest, UrlIngestRequest
 from app.schemas.contracts import IngestResult, SourceType
@@ -195,11 +195,16 @@ def validate_and_save_upload(file: UploadFile) -> tuple[Path, SourceType, str]:
                         f"Upload exceeds maximum allowed size of {settings.MAX_UPLOAD_MB} MB"
                     )
                 out_file.write(chunk)
-    except Exception:
-        # Clean up partially written file on failure
+    except AppError:
         if dest_path.exists():
             dest_path.unlink(missing_ok=True)
         raise
+    except Exception as exc:
+        # Clean up partially written file on failure without exposing OS paths
+        if dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        logger.exception("Failed storing uploaded file (error_type=%s)", type(exc).__name__)
+        raise AppError("INTERNAL_ERROR", get_default_message("INTERNAL_ERROR")) from exc
 
     return dest_path, expected_source_type, orig_name
 
@@ -213,7 +218,7 @@ def validate_url_safety(url_str: str) -> str:
     Validate URL syntax and enforce strict SSRF protections:
     1. Scheme must be HTTP or HTTPS.
     2. Hostname must be present and syntactically valid.
-    3. Block loopback, private RFC-1918, carrier-grade NAT, link-local, and cloud metadata.
+    3. Block loopback, private RFC-198, carrier-grade NAT, link-local, and cloud metadata.
     4. Resolve DNS and inspect all target IP addresses.
     """
     if not url_str or not url_str.strip():
@@ -223,7 +228,8 @@ def validate_url_safety(url_str: str) -> str:
     try:
         parsed = urllib.parse.urlparse(url_clean)
     except Exception as exc:
-        raise AppError("URL_INVALID", f"Malformed URL syntax: {exc}") from exc
+        logger.warning("URL parsing rejected input (error_type=%s)", type(exc).__name__)
+        raise AppError("URL_INVALID", "The provided URL syntax is invalid.") from exc
 
     if parsed.scheme.lower() not in ("http", "https"):
         raise AppError("URL_INVALID", "URL scheme must be http or https")
@@ -241,9 +247,11 @@ def validate_url_safety(url_str: str) -> str:
     try:
         addr_info = socket.getaddrinfo(hostname, None)
     except socket.gaierror as exc:
-        raise AppError("URL_FETCH_FAILED", f"Could not resolve hostname '{hostname}'") from exc
+        logger.warning("Hostname resolution failed (error_type=%s)", type(exc).__name__)
+        raise AppError("URL_FETCH_FAILED", "Could not retrieve the webpage. Please verify the hostname is reachable.") from exc
     except Exception as exc:
-        raise AppError("URL_FETCH_FAILED", f"DNS lookup failed for '{hostname}': {exc}") from exc
+        logger.warning("DNS lookup failed (error_type=%s)", type(exc).__name__)
+        raise AppError("URL_FETCH_FAILED", "Could not retrieve the webpage. Please verify the URL is reachable.") from exc
 
     for family, socktype, proto, canonname, sockaddr in addr_info:
         ip_str = sockaddr[0]

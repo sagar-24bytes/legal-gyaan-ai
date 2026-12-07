@@ -8,7 +8,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.errors import AppError
+from app.errors import AppError, get_default_message
 from app.rag import retrieve_chunks
 from app.schemas.api import ChatRequest
 from app.schemas.contracts import AnswerResponse, RetrievedChunk
@@ -147,9 +147,27 @@ def process_chat(request: ChatRequest, db: Session) -> dict[str, Any]:
         with acquire_llm_slot():
             from app.answer.model import check_llm_ready
             if not check_llm_ready():
-                raise AppError("LLM_UNAVAILABLE", "The local Ollama model is unavailable.")
+                raise AppError("LLM_UNAVAILABLE", get_default_message("LLM_UNAVAILABLE"))
             from app.answer.graph import run_answer_graph
-            answer = run_answer_graph(question=question, chunks=chunks)
+            try:
+                answer = run_answer_graph(question=question, chunks=chunks)
+            except AppError as exc:
+                if exc.code in {"LLM_UNAVAILABLE", "INTERNAL_ERROR"}:
+                    logger.warning(
+                        "Chat generation failed (conversation_id=%s, error_code=%s, error_type=%s)",
+                        conversation_id,
+                        exc.code,
+                        type(exc).__name__,
+                    )
+                    raise AppError(exc.code, get_default_message(exc.code)) from exc
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected failure in chat generation (conversation_id=%s, error_type=%s)",
+                    conversation_id,
+                    type(exc).__name__,
+                )
+                raise AppError("INTERNAL_ERROR", get_default_message("INTERNAL_ERROR")) from exc
 
     _persist_message(db, conversation_id, "assistant", answer.model_dump(mode="json"))
     return {
