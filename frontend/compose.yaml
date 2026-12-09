@@ -1,0 +1,9 @@
+services:
+  frontend:
+    build:
+      context: .
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:80"
+    environment:
+      BACKEND_BASE_URL: ${DOCKER_BACKEND_BASE_URL:-http://host.docker.internal:8000}
+      BACKEND_ACCESS_TOKEN: ${BACKEND_ACCESS_TOKEN:?Set BACKEND_ACCESS_TOKEN to the existing FastAPI token}
