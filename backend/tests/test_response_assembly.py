@@ -852,8 +852,8 @@ def test_33_all_claims_rejected_retry_fails_status_is_abstained():
     assert response.answer == STANDARD_ABSTAIN_MSG
 
 
-def test_34_retry_produces_valid_claims_status_is_partially_answered():
-    """Test 34: All claims rejected in Gen 1, retry produces valid claims -> status is 'partially_answered'."""
+def test_34_retry_produces_valid_claims_status_is_answered():
+    """Test 34: All claims rejected in Gen 1, retry replaces with valid claims -> status is 'answered'."""
     chunk = make_chunk()
     state = make_test_state(chunks=[chunk])
     state.retry_count = 1
@@ -869,9 +869,11 @@ def test_34_retry_produces_valid_claims_status_is_partially_answered():
     ]
 
     response = assemble_answer_response(state)
-    assert response.status == "partially_answered"
+    assert response.status == "answered"
     assert len(response.claims) == 1
     assert response.claims[0].text == "Refined good claim."
+    assert any("revision retry" in w.lower() for w in response.warnings)
+    assert len(state.failed_claims) == 1
 
 
 def test_35_insufficient_evidence_before_generation_status_is_abstained():
@@ -1269,9 +1271,10 @@ def test_53_graph_execution_retry_success_retry_count_1():
         assert resp is not None
         assert isinstance(resp, AnswerResponse)
         assert resp.retry_count == 1
-        assert resp.status == "partially_answered"  # Gen 1 claim was rejected
+        assert resp.status == "answered"  # All Gen 2 replacement claims verified
         assert len(resp.claims) == 1
         assert resp.claims[0].text == "Rent is $1,200."
+        assert len(final_state.get("failed_claims", [])) == 1
 
 
 def test_54_graph_execution_retry_failure_abstained():

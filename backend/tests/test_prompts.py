@@ -136,6 +136,11 @@ def test_support_instructions_reject_unsupported_and_extrapolated_claims():
     assert "extrapolation" in system_text.lower()
     assert "When in doubt, mark supported=False" in system_text
     assert "Never approve a claim based on outside legal knowledge" in system_text
+    assert "<user_question>" in human_text
+    assert "<claim>" in human_text
+    assert "<verified_supporting_quotations>" in human_text
+    assert "<cited_source_context>" in human_text
+    assert "<document_structural_context>" in human_text
     assert "{claim_text}" in human_text
     assert "{quote}" in human_text
 
@@ -243,3 +248,41 @@ def test_formatting_helper_utilities():
 
     # Empty claims list
     assert format_claims_for_retry([]) == "[No previous claims generated]"
+
+
+def test_generation_prompt_enforces_atomic_claims_and_contiguous_quotes():
+    """Verify generation prompt requires atomic per-row claims and contiguous single-chunk quotes."""
+    system_text = GENERATION_PROMPT.messages[0].prompt.template.lower()
+    human_text = GENERATION_PROMPT.messages[1].prompt.template.lower()
+
+    assert "one atomic claim per distinct" in system_text
+    assert "table row" in system_text
+    assert "scope each claim strictly to what its own cited quotation establishes" in system_text
+    assert "include all key values needed to answer the question" in system_text
+    assert "inspect the contents of each chunk alias" in system_text
+    assert "never assume all rows of a table or list belong to one chunk" in system_text
+    assert "copied contiguously" in system_text
+    assert "never omit intermediate text" in system_text
+    assert "never combine or stitch information from multiple chunks" in system_text
+    assert "one atomic claim per distinct" in human_text
+    assert "inspect each chunk alias independently" in human_text
+    assert "contiguous" in human_text
+
+
+def test_retry_prompt_instructs_decomposing_failed_compound_claims():
+    """Verify retry prompt instructs splitting failed compound claims into atomic claims."""
+    system_text = RETRY_PROMPT.messages[0].prompt.template.lower()
+    human_text = RETRY_PROMPT.messages[1].prompt.template.lower()
+
+    assert "decompose it into smaller atomic claims" in system_text
+    assert "inspect every chunk alias independently" in system_text
+    assert "narrow the claim phrasing" in system_text
+    assert "contiguous verbatim quotation from that single chunk" in system_text
+    assert "only when the supplied evidence genuinely cannot support" in system_text
+    assert "split failed compound claims into smaller atomic claims" in human_text
+    assert "inspect every chunk alias independently" in human_text
+    assert "narrow claim wording" in human_text
+    assert "contiguous verbatim excerpt" in human_text
+    assert "never copy diagnostic feedback annotations" in system_text
+    assert "copy supporting_quotes only from the original <retrieved_evidence> chunks" in system_text
+    assert "never copy diagnostic feedback labels" in human_text

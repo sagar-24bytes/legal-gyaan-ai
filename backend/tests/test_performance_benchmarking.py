@@ -388,7 +388,7 @@ def test_08_partial_answer_preserves_valid_and_omits_invalid():
         final_state = compiled.invoke(state)
 
         resp = final_state.get("final_response")
-        assert resp.status == "partially_answered"
+        assert resp.status == "answered"
         assert len(resp.claims) == 2  # Gen 1 rent claim preserved + Gen 2 pet claim added
         assert any("Pets are prohibited" in c.text for c in resp.claims)
         assert any("Rent is $2,000" in c.text for c in resp.claims)

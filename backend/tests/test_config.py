@@ -76,12 +76,15 @@ def test_08_answering_and_verification_rules_defaults():
     assert settings.LLM_SUPPORT_CHECK is True
 
 
-def test_09_security_and_rate_limiting_defaults():
+def test_09_security_and_rate_limiting_defaults(monkeypatch):
     """Verify security, CORS, and rate limiting match Master Plan §8.6, §10.1."""
-    assert settings.ACCESS_TOKEN == "replace-with-a-long-random-value"
-    assert settings.RATE_LIMIT_PER_MIN == 20
-    assert "http://localhost:5173" in settings.ALLOWED_ORIGINS
-    assert "https://your-app.vercel.app" in settings.ALLOWED_ORIGINS
+    for var in ("ACCESS_TOKEN", "RATE_LIMIT_PER_MIN", "ALLOWED_ORIGINS"):
+        monkeypatch.delenv(var, raising=False)
+    default_settings = Settings(_env_file=None)
+    assert default_settings.ACCESS_TOKEN == "replace-with-a-long-random-value"
+    assert default_settings.RATE_LIMIT_PER_MIN == 20
+    assert "http://localhost:5173" in default_settings.ALLOWED_ORIGINS
+    assert "https://your-app.vercel.app" in default_settings.ALLOWED_ORIGINS
 
 
 def test_10_concurrency_lock_timeout():
@@ -137,11 +140,23 @@ def test_14_get_settings_singleton():
     assert s1 is settings
 
 
-def test_15_env_example_matches_settings_storage_defaults():
+def test_15_env_example_matches_settings_storage_defaults(monkeypatch):
     """Verify .env.example storage paths align cleanly with Settings defaults."""
     from pathlib import Path
 
-    repo_root = settings.repo_root
+    for var in (
+        "DATA_DIR",
+        "CHROMA_DIR",
+        "SQLITE_PATH",
+        "UPLOAD_DIR",
+        "ACCESS_TOKEN",
+        "RATE_LIMIT_PER_MIN",
+        "LLM_SEMAPHORE_TIMEOUT_S",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    default_settings = Settings(_env_file=None)
+
+    repo_root = default_settings.repo_root
     env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
     parsed: dict[str, str] = {}
     for line in env_example.splitlines():
@@ -150,13 +165,13 @@ def test_15_env_example_matches_settings_storage_defaults():
             k, v = clean.split("=", 1)
             parsed[k.strip()] = v.strip()
 
-    assert parsed["DATA_DIR"] == settings.DATA_DIR
-    assert parsed["CHROMA_DIR"] == settings.CHROMA_DIR
-    assert parsed["SQLITE_PATH"] == settings.SQLITE_PATH
-    assert parsed["UPLOAD_DIR"] == settings.UPLOAD_DIR
-    assert parsed["ACCESS_TOKEN"] == settings.ACCESS_TOKEN
-    assert int(parsed["RATE_LIMIT_PER_MIN"]) == settings.RATE_LIMIT_PER_MIN
-    assert float(parsed["LLM_SEMAPHORE_TIMEOUT_S"]) == settings.LLM_SEMAPHORE_TIMEOUT_S
+    assert parsed["DATA_DIR"] == default_settings.DATA_DIR
+    assert parsed["CHROMA_DIR"] == default_settings.CHROMA_DIR
+    assert parsed["SQLITE_PATH"] == default_settings.SQLITE_PATH
+    assert parsed["UPLOAD_DIR"] == default_settings.UPLOAD_DIR
+    assert parsed["ACCESS_TOKEN"] == default_settings.ACCESS_TOKEN
+    assert int(parsed["RATE_LIMIT_PER_MIN"]) == default_settings.RATE_LIMIT_PER_MIN
+    assert float(parsed["LLM_SEMAPHORE_TIMEOUT_S"]) == default_settings.LLM_SEMAPHORE_TIMEOUT_S
     assert isinstance(repo_root, Path)
 
 

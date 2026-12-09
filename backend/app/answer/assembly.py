@@ -346,12 +346,14 @@ def assemble_answer_response(state: AnswerGraphState) -> AnswerResponse:
     # -------------------------------------------------------------------------
     final_answer_text = " ".join(formatted_sentences)
 
-    # Determine whether any claims failed across the entire workflow
+    # Determine whether any claims in the final answer attempt failed or were omitted.
+    # Historical failures from Pass 1 (state.failed_claims) remain preserved in state
+    # for diagnostics, but do not downgrade status to 'partially_answered' when Pass 2
+    # successfully replaces them with fully verified claims.
     has_current_failures = any(not r.get("is_valid") for r in state.verification_results)
-    has_historical_failures = bool(state.failed_claims)
-    had_omitted_claims = len(assembled_claims) < len(state.claims) or (
-        state.first_generated_answer
-        and len(assembled_claims) < len(state.first_generated_answer.claims)
+    had_omitted_final_claims = len(assembled_claims) < len(state.claims)
+    empty_retry_with_prior_failures = (
+        state.retry_count > 0 and not state.claims and bool(state.failed_claims)
     )
     insufficient_flag = bool(
         state.generated_answer and state.generated_answer.insufficient_evidence
@@ -359,8 +361,8 @@ def assemble_answer_response(state: AnswerGraphState) -> AnswerResponse:
 
     any_claim_rejected = (
         has_current_failures
-        or has_historical_failures
-        or had_omitted_claims
+        or had_omitted_final_claims
+        or empty_retry_with_prior_failures
         or insufficient_flag
     )
 

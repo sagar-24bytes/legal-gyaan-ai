@@ -199,6 +199,7 @@ def verify_claims(
     check_support: bool = False,
     llm: Any = None,
     raise_on_error: bool = False,
+    question: str | None = None,
 ) -> list[ClaimVerificationResult]:
     """
     Deterministically verify structural and textual integrity of claims against evidence,
@@ -363,9 +364,56 @@ def verify_claims(
 
     # Phase 2: If support check requested, run O-06 model-based verification
     if check_support:
-        verify_claims_support(results, llm=llm, check_support=True, raise_on_error=raise_on_error)
+        verify_claims_support(
+            results,
+            llm=llm,
+            check_support=True,
+            raise_on_error=raise_on_error,
+            chunk_map=chunk_map,
+            question=question,
+        )
 
     return results
+
+
+def _build_support_contexts(
+    cited_aliases: list[str],
+    chunk_map: dict[str, RetrievedChunk] | None,
+) -> tuple[str, str]:
+    """
+    Build <cited_source_context> and <document_structural_context> from chunk_map
+    for the cited aliases without altering deterministic quotations.
+    """
+    if not chunk_map:
+        return "[No cited source context provided]", "[No additional document structural context provided]"
+
+    cited_set = set(cited_aliases)
+    cited_doc_ids = {
+        getattr(chunk_map[a], "document_id", None)
+        for a in cited_aliases
+        if a in chunk_map
+    }
+    cited_parts: list[str] = []
+    structural_parts: list[str] = []
+
+    for alias, chunk in chunk_map.items():
+        text = (getattr(chunk, "text", None) or "").strip()
+        if not text:
+            continue
+        if alias in cited_set:
+            cited_parts.append(f"{alias}\n{text}")
+        else:
+            doc_id = getattr(chunk, "document_id", None)
+            if not cited_doc_ids or doc_id in cited_doc_ids:
+                structural_parts.append(f"{alias}\n{text}")
+
+    cited_ctx = "\n\n".join(cited_parts) if cited_parts else "[No cited source context provided]"
+    structural_ctx = (
+        "\n\n".join(structural_parts)
+        if structural_parts
+        else "[No additional document structural context provided]"
+    )
+    return cited_ctx, structural_ctx
 
 
 def verify_claim_support(
@@ -373,12 +421,16 @@ def verify_claim_support(
     source_quotes: list[str],
     llm: Any = None,
     raise_on_error: bool = False,
+    question: str | None = None,
+    cited_source_context: str | None = None,
+    document_structural_context: str | None = None,
 ) -> SupportDecision:
     """
     Evaluate whether a candidate factual claim is semantically supported by verified source quotations.
 
     In accordance with Master Plan Version 2.0 §7.5.B:
-    - Receives the claim text and only the verified source quotations recovered by O-05.
+    - Receives the claim text and verified source quotations recovered by O-05,
+      along with optional user question and retrieved chunk/structural context.
     - Evaluates using conservative semantic reasoning (rejects extrapolation, distortion, contradiction).
     - Uses local structured Qwen2.5 7B model.
     - Does not mark uncertain or failing LLM output as supported.
@@ -396,12 +448,20 @@ def verify_claim_support(
             reason="No verified supporting quotations provided for semantic evaluation.",
         )
 
-    # Format the verified source quotations
+    # Format the verified source quotations and optional structural contexts
     formatted_quotes = format_support_quotes(source_quotes)
-    prompt_messages = SUPPORT_PROMPT.format_messages(
-        claim_text=clean_claim,
-        quote=formatted_quotes,
-    )
+    prompt_kwargs: dict[str, Any] = {
+        "claim_text": clean_claim,
+        "quote": formatted_quotes,
+    }
+    if question and question.strip():
+        prompt_kwargs["user_question"] = question.strip()
+    if cited_source_context and cited_source_context.strip():
+        prompt_kwargs["cited_source_context"] = cited_source_context.strip()
+    if document_structural_context and document_structural_context.strip():
+        prompt_kwargs["document_structural_context"] = document_structural_context.strip()
+
+    prompt_messages = SUPPORT_PROMPT.format_messages(**prompt_kwargs)
 
     runner = llm if llm is not None else get_support_llm()
 
@@ -447,6 +507,8 @@ def verify_claims_support(
     llm: Any = None,
     check_support: bool | None = None,
     raise_on_error: bool = False,
+    chunk_map: dict[str, RetrievedChunk] | None = None,
+    question: str | None = None,
 ) -> list[ClaimVerificationResult]:
     """
     Run model-based support verification (O-06) on deterministically verified claims.
@@ -477,12 +539,16 @@ def verify_claims_support(
         if not should_run:
             continue
 
-        # Evaluate semantic support against verified source_quotes
+        # Evaluate semantic support against verified source_quotes with chunk structural context
+        cited_ctx, structural_ctx = _build_support_contexts(r.cited_aliases, chunk_map)
         decision = verify_claim_support(
             claim_text=r.claim_text,
             source_quotes=r.source_quotes,
             llm=llm,
             raise_on_error=raise_on_error,
+            question=question,
+            cited_source_context=cited_ctx,
+            document_structural_context=structural_ctx,
         )
         r.support_decision = decision
 

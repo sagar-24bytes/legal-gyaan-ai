@@ -38,7 +38,7 @@ from app.answer.prompts import (
 )
 from app.answer.schemas import Claim, GeneratedAnswer
 from app.answer.sufficiency import check_evidence_sufficiency
-from app.answer.verifier import normalize_text_for_matching, verify_claims
+from app.answer.verifier import find_quote_in_text, normalize_text_for_matching, verify_claims
 from app.config import settings
 from app.errors import AppError
 from app.schemas.contracts import AnswerResponse, RetrievedChunk
@@ -68,9 +68,100 @@ def deduplicate_claims(claims: list[Claim]) -> list[Claim]:
     return deduped
 
 
+_MIN_FRAGMENT_CHARS = 12
+_MIN_FRAGMENT_WORDS = 2
+
+
+def _extract_meaningful_fragments(quote: str) -> list[str]:
+    """
+    Split a failed quotation into meaningful non-trivial line fragments.
+    Filters out short common words, standalone numbers, and punctuation.
+    """
+    fragments: list[str] = []
+    seen: set[str] = set()
+    for raw_line in (quote or "").splitlines():
+        line = raw_line.strip().strip("\"'")
+        norm = normalize_text_for_matching(line)
+        if len(norm) < _MIN_FRAGMENT_CHARS or len(norm.split()) < _MIN_FRAGMENT_WORDS:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            fragments.append(line)
+    return fragments
+
+
+def _fragment_matches_chunk(fragment: str, chunk_text: str) -> bool:
+    """Check whether a fragment appears in chunk_text using verifier matching rules."""
+    found, _ = find_quote_in_text(fragment, chunk_text)
+    if found:
+        return True
+    stripped = fragment.rstrip(".,;:")
+    if stripped and stripped != fragment:
+        found_stripped, _ = find_quote_in_text(stripped, chunk_text)
+        return found_stripped
+    return False
+
+
+def _diagnose_quote_across_chunks(
+    quote: str,
+    cited_aliases: list[str],
+    chunk_map: dict[str, RetrievedChunk],
+) -> list[str]:
+    """
+    Deterministically locate meaningful fragments of a failed quotation across
+    all retrieved chunks in chunk_map without modifying claims or quotes.
+    """
+    fragments = _extract_meaningful_fragments(quote)
+    if not fragments or not chunk_map:
+        return []
+
+    cited_set = set(cited_aliases)
+    in_cited_frags: list[tuple[str, list[str]]] = []
+    in_other_frags: list[tuple[str, list[str]]] = []
+    missing_frags: list[str] = []
+
+    for frag in fragments:
+        matched_cited: list[str] = []
+        matched_other: list[str] = []
+        for alias, chunk in chunk_map.items():
+            chunk_text = getattr(chunk, "text", "") or ""
+            if _fragment_matches_chunk(frag, chunk_text):
+                if alias in cited_set:
+                    matched_cited.append(alias)
+                else:
+                    matched_other.append(alias)
+        if matched_cited:
+            in_cited_frags.append((frag, matched_cited))
+        elif matched_other:
+            in_other_frags.append((frag, matched_other))
+        else:
+            missing_frags.append(frag)
+
+    diagnostics: list[str] = []
+    cited_str = ", ".join(cited_aliases) if cited_aliases else "the cited chunk"
+    if in_cited_frags:
+        diagnostics.append(
+            f"- Partial fragment match: {len(in_cited_frags)} of {len(fragments)} checked lines exist in {cited_str}; "
+            "a partial match does NOT make a multi-line or cross-chunk quotation valid."
+        )
+    if in_other_frags:
+        for frag, aliases in in_other_frags[:4]:
+            alias_str = ", ".join(aliases)
+            diagnostics.append(
+                f"- Relevant passage located in {alias_str} rather than {cited_str}: {frag}"
+            )
+    if missing_frags:
+        for frag in missing_frags[:4]:
+            diagnostics.append(
+                f"- Passage not found in any retrieved chunk: {frag}"
+            )
+    return diagnostics
+
+
 def construct_retry_feedback(
     failed_claims: list[dict[str, Any]],
     alias_map: dict[str, str],
+    chunk_map: dict[str, RetrievedChunk] | None = None,
 ) -> str:
     """
     Construct clear, actionable, per-claim corrective feedback for the retry prompt.
@@ -78,6 +169,7 @@ def construct_retry_feedback(
     In accordance with Master Plan §7.6.5 and Task O-09:
     - Identifies invalid or missing aliases.
     - Identifies missing or fabricated quotations.
+    - Reports deterministic chunk-level locations for failed quotation fragments.
     - Identifies claims rejected by semantic support check.
     - Instructs the model to remove unsupported assertions or generate narrower,
       strictly supported replacement claims.
@@ -106,12 +198,17 @@ def construct_retry_feedback(
                     f"Referenced alias '{a}' does not exist in the evidence. Valid aliases are: {valid_aliases_str}."
                 )
 
-        # 2. Quotation issues
+        # 2. Quotation issues + deterministic chunk-level fragment diagnostics
+        location_notes: list[str] = []
         if invalid_quotes:
             for q in invalid_quotes:
                 specific_issues.append(
                     f"Quotation '{q}' was NOT found verbatim in the cited excerpt(s). Supporting quotations must be exact, verbatim substrings."
                 )
+                if chunk_map:
+                    location_notes.extend(
+                        _diagnose_quote_across_chunks(q, cited_aliases, chunk_map)
+                    )
         elif not r.get("valid_quotes"):
             specific_issues.append("No valid supporting quotation from the cited excerpt was provided.")
 
@@ -128,10 +225,18 @@ def construct_retry_feedback(
                 specific_issues.append(err)
 
         issue_desc = "; ".join(specific_issues) if specific_issues else "Claim is not supported by the cited evidence."
+        cited_display = ", ".join(cited_aliases) if cited_aliases else "[none]"
+        location_block = (
+            "\n  Evidence-location result:\n  " + "\n  ".join(location_notes)
+            if location_notes
+            else ""
+        )
         feedback_lines.append(
-            f"Failed Claim {c_idx} ('{c_text}'):\n"
-            f"  Specific Issues: {issue_desc}\n"
-            f"  Action Required: Either remove this claim entirely, or revise it to state ONLY what is strictly, directly, and verbatim established by the available evidence excerpts."
+            f"Failed Claim {c_idx} ({c_text}):\n"
+            f"  Currently cited aliases: {cited_display}\n"
+            f"  Specific Issues: {issue_desc}{location_block}\n"
+            f"  Available evidence aliases: {valid_aliases_str}\n"
+            f"  Action Required: Select the alias containing the complete supporting passage, create separate atomic claims with exact contiguous text copied ONLY from <retrieved_evidence>, and do not copy diagnostic labels or alias annotations into supporting_quotes."
         )
 
     return "\n\n".join(feedback_lines)
@@ -313,6 +418,138 @@ generate_answer_node = make_generate_answer_node()
 # 4. Node: verify_answer
 # ============================================================================
 
+_OUTER_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("'", "'"),
+    ('"', '"'),
+    ("\u2018", "\u2019"),
+    ("\u201c", "\u201d"),
+)
+
+
+def _unwrap_single_outer_quote_pair(quote: str) -> str | None:
+    """
+    If quote has a single balanced pair of enclosing outer quotation marks,
+    return the inner text without modifying internal punctuation or whitespace.
+    Otherwise return None.
+    """
+    stripped = (quote or "").strip()
+    if len(stripped) < 2:
+        return None
+    for open_q, close_q in _OUTER_QUOTE_PAIRS:
+        if stripped.startswith(open_q) and stripped.endswith(close_q):
+            inner = stripped[1:-1]
+            return inner if inner else None
+    return None
+
+
+def normalize_claims_for_verification(
+    claims: list[Claim],
+    alias_map: dict[str, str],
+    chunk_map: dict[str, RetrievedChunk],
+) -> tuple[list[Claim], list[dict[str, Any]]]:
+    """
+    Safely preprocess model-generated claims before deterministic verification:
+    1. Strip a single balanced outer quotation wrapper ONLY when the original quote
+       fails exact matching and the unwrapped quote matches retrieved evidence.
+    2. Reconcile a wrong known chunk alias ONLY when the complete exact quote is
+       absent from the cited chunk(s) and appears in exactly one other chunk.
+
+    Preserves all original values in the returned audit trail and never fabricates
+    or weakens verification.
+    """
+    if not claims or not chunk_map:
+        return list(claims), []
+
+    normalized_claims: list[Claim] = []
+    audit_trail: list[dict[str, Any]] = []
+
+    for idx, claim in enumerate(claims, start=1):
+        orig_aliases = list(claim.chunk_ids)
+        orig_quotes = list(claim.supporting_quotes)
+        new_quotes: list[str] = []
+        quote_changes: list[dict[str, str]] = []
+
+        # Only attempt alias reconciliation when all cited aliases are known in chunk_map
+        all_aliases_known = bool(orig_aliases) and all(a in chunk_map for a in orig_aliases)
+
+        for q in orig_quotes:
+            # Step 1: Check if original quote already matches any cited chunk
+            matched_cited = any(
+                a in chunk_map and find_quote_in_text(q, chunk_map[a].text or "")[0]
+                for a in orig_aliases
+            )
+            if matched_cited:
+                new_quotes.append(q)
+                continue
+
+            # Step 2: Try unwrapping a single balanced pair of outer quotation marks
+            inner = _unwrap_single_outer_quote_pair(q)
+            if inner is not None:
+                matched_any = any(
+                    find_quote_in_text(inner, ch.text or "")[0]
+                    for ch in chunk_map.values()
+                )
+                if matched_any:
+                    new_quotes.append(inner)
+                    quote_changes.append({"original": q, "normalized": inner})
+                    continue
+
+            # Keep original quote unchanged if unwrapping did not yield an exact match
+            new_quotes.append(q)
+
+        # Step 3: Safe chunk-alias reconciliation when quote is absent from cited chunk(s)
+        new_aliases = list(orig_aliases)
+        alias_audit: dict[str, Any] | None = None
+        if all_aliases_known and new_quotes:
+            all_quotes_in_cited = all(
+                any(find_quote_in_text(q, chunk_map[a].text or "")[0] for a in orig_aliases)
+                for q in new_quotes
+            )
+            if not all_quotes_in_cited:
+                # Find aliases that contain ALL quotes of this claim as exact matches
+                candidate_aliases = [
+                    alias
+                    for alias, chunk in chunk_map.items()
+                    if alias not in orig_aliases
+                    and all(find_quote_in_text(q, chunk.text or "")[0] for q in new_quotes)
+                ]
+                if len(candidate_aliases) == 1:
+                    new_aliases = [candidate_aliases[0]]
+                    alias_audit = {
+                        "original_aliases": orig_aliases,
+                        "corrected_aliases": new_aliases,
+                        "status": "corrected",
+                    }
+                elif len(candidate_aliases) > 1:
+                    alias_audit = {
+                        "original_aliases": orig_aliases,
+                        "candidate_aliases": candidate_aliases,
+                        "status": "ambiguous_not_corrected",
+                    }
+
+        if quote_changes or alias_audit:
+            audit_entry = {
+                "claim_index": idx,
+                "quote_changes": quote_changes,
+                "alias_change": alias_audit,
+            }
+            audit_trail.append(audit_entry)
+            logger.info("Citation preprocessing audit for claim %d: %s", idx, audit_entry)
+
+        if new_quotes != orig_quotes or new_aliases != orig_aliases:
+            normalized_claims.append(
+                Claim(
+                    text=claim.text,
+                    chunk_ids=new_aliases,
+                    supporting_quotes=new_quotes,
+                )
+            )
+        else:
+            normalized_claims.append(claim)
+
+    return normalized_claims, audit_trail
+
+
 def make_verify_answer_node(
     llm: Any = None,
     check_support: bool | None = None,
@@ -325,16 +562,26 @@ def make_verify_answer_node(
             else getattr(settings, "LLM_SUPPORT_CHECK", True)
         )
 
-        results = verify_claims(
+        normalized_claims, _audit = normalize_claims_for_verification(
             claims=state.claims,
+            alias_map=state.alias_map,
+            chunk_map=state.chunk_map,
+        )
+
+        results = verify_claims(
+            claims=normalized_claims,
             alias_map=state.alias_map,
             chunk_map=state.chunk_map,
             check_support=should_support,
             llm=llm,
+            question=state.question,
         )
 
         serialized_results = [r.to_dict() for r in results]
-        return {"verification_results": serialized_results}
+        return {
+            "claims": normalized_claims,
+            "verification_results": serialized_results,
+        }
 
     return node
 
@@ -396,6 +643,7 @@ def retry_answer_node(state: AnswerGraphState) -> dict[str, Any]:
     feedback_text = construct_retry_feedback(
         failed_claims=failed_claims,
         alias_map=state.alias_map,
+        chunk_map=state.chunk_map,
     )
 
     # 4. Archive Generation 1 state
