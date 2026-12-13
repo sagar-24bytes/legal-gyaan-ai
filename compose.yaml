@@ -1,0 +1,58 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: legal-gyaan-backend
+    restart: unless-stopped
+    env_file:
+      - path: ./backend/.env
+        required: true
+    environment:
+      # Override host-specific paths/URLs inside the Linux container while keeping backend/.env unchanged
+      DATA_DIR: /app/backend/data
+      CHROMA_DIR: /app/backend/data/chroma
+      SQLITE_PATH: /app/backend/data/app.db
+      UPLOAD_DIR: /app/backend/data/uploads
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      TESSERACT_CMD: /usr/bin/tesseract
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8000"
+    volumes:
+      - backend_data:/app/backend/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: legal-gyaan-frontend
+    restart: unless-stopped
+    env_file:
+      - path: ./frontend/.env
+        required: true
+    environment:
+      # Communicate with the backend container over the shared Docker Compose network
+      BACKEND_BASE_URL: http://backend:8000
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  backend_data:
+    name: legal_gyaan_backend_data

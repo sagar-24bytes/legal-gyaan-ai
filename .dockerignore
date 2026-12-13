@@ -1,0 +1,24 @@
+# Exclude local environments, secrets, data, and frontend from backend build context
+.git/
+.github/
+.vscode/
+.venv/
+venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+backend/data/
+backend/tests/
+backend/docs/
+frontend/
+docs/
+eval/
+*.db
+*.db-*
+*.sqlite*
+*.log

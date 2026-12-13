@@ -126,11 +126,11 @@ Legal Gyaan AI runs a self-hosted RAG and verification pipeline on local infrast
 
 ## D. System Architecture
 
-Legal Gyaan AI runs as a self-contained local stack:
-- **React frontend** is built inside a multi-stage Docker image and served by **Nginx** on `127.0.0.1:3000`.
-- **Nginx reverse proxy** forwards `/api/*` requests to the local **FastAPI** server (`http://host.docker.internal:8000` by default), injecting `X-Access-Token` server-side so secrets never enter browser JavaScript.
-- **FastAPI backend** validates requests, enforces token authentication and rate limits, orchestrates ingestion and chat, and persists state in **SQLite** and local file storage.
-- **Ollama** serves `qwen2.5:7b` locally (`http://localhost:11434`), while **BAAI/bge-small-en-v1.5** and **ChromaDB** handle embeddings and vector storage locally on disk.
+Legal Gyaan AI runs as a self-contained local stack orchestrated from the root `compose.yaml`:
+- **React frontend** is built inside a multi-stage Docker image (`frontend/Dockerfile`) and served by **Nginx** on `127.0.0.1:3000`.
+- **Nginx reverse proxy** forwards `/api/*` requests to the **FastAPI** backend container (`http://backend:8000` over the shared Docker network), injecting `X-Access-Token` server-side so secrets never enter browser JavaScript.
+- **FastAPI backend** runs inside the `legal-gyaan-backend` container (`backend/Dockerfile`), validates requests, enforces token authentication and rate limits, orchestrates ingestion and chat, and persists state to a Docker volume (`backend_data` at `/app/backend/data`).
+- **Ollama** runs on the host (`http://host.docker.internal:11434` from inside the container) to serve `qwen2.5:7b` locally, while **BAAI/bge-small-en-v1.5** and **ChromaDB** handle embeddings and vector storage inside the backend container's persistent volume.
 
 ```mermaid
 flowchart LR
@@ -142,8 +142,8 @@ flowchart LR
         ReactUI -->|"Same-origin /api/*"| Nginx["Nginx Proxy\n(injects X-Access-Token)"]
     end
 
-    subgraph Backend["3. FastAPI Backend"]
-        Nginx -->|"HTTP :8000"| FastAPI["FastAPI App\n(Auth + SlowAPI Rate Limiter)"]
+    subgraph Backend["3. FastAPI Backend Container"]
+        Nginx -->|"HTTP http://backend:8000"| FastAPI["FastAPI App\n(Auth + SlowAPI Rate Limiter)"]
     end
 
     subgraph Ingestion["4. Document Ingestion & Indexing"]
@@ -410,35 +410,31 @@ Set `BACKEND_ACCESS_TOKEN` in `frontend/.env` to the **exact same value** as `AC
 
 > **Nginx Reverse Proxy:** Because the React app sends requests to same-origin `/api/*`, Nginx strips `/api` and injects `X-Access-Token` server-side—keeping `BACKEND_ACCESS_TOKEN` out of browser JavaScript.
 
-### Step 7: Start the backend
+### Step 7: Start the complete stack using Docker Compose
 
-From the **repository root** (`legal-gyaan-ai/`):
-
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
-```
-
-- `--host 0.0.0.0` ensures the Docker container can reach FastAPI via `host.docker.internal:8000`.
-- Health endpoint: `http://127.0.0.1:8000/health`
-- Swagger UI: `http://127.0.0.1:8000/docs` (ReDoc: `http://127.0.0.1:8000/redoc`)
-
-### Step 8: Start the frontend using Docker
-
-In a **second terminal** from `frontend/` (with Docker running):
+From the **repository root** (`legal-gyaan-ai/`), with Docker running and Ollama running on your host:
 
 ```powershell
-cd frontend
 docker compose up --build -d
 ```
 
-- Check container status: `docker compose ps`
-- View logs: `docker compose logs -f frontend`
+You no longer need to start FastAPI manually when using the root `compose.yaml`. The backend container builds from `backend/Dockerfile` (installing Tesseract OCR and Python dependencies), starts Uvicorn on `0.0.0.0:8000`, overrides `OLLAMA_BASE_URL=http://host.docker.internal:11434`, `TESSERACT_CMD=/usr/bin/tesseract`, and `/app/backend/data/...` inside the container, and waits for `/health` before starting the `frontend` container.
+
+### Step 8: Verify container status and logs
+
+From the **repository root**:
+
+```powershell
+docker compose ps
+docker compose logs -f
+```
 
 ### Step 9: Open the application
 
 - Frontend UI: **[http://localhost:3000](http://localhost:3000)**
-- Direct backend health: `http://127.0.0.1:8000/health`
 - Frontend-to-backend proxy health: `http://127.0.0.1:3000/api/health` (expected: `{"status":"ok","ollama":true,"chroma":true,"tesseract":true,"version":"1.0"}`)
+
+*(If running FastAPI directly on the host instead of Docker, use `.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000` and check `http://127.0.0.1:8000/health` and `http://127.0.0.1:8000/docs`.)*
 
 ### Step 10: First-time usage
 
@@ -453,22 +449,22 @@ docker compose up --build -d
 
 ## I. Running the Project After Initial Setup
 
-You do **not** need to pull `qwen2.5:7b` again, recreate `.venv`, reinstall `requirements.txt`, or rebuild Docker images on daily runs. Rebuild (`docker compose up --build -d`) only when `frontend/` code, `Dockerfile`, or `nginx.conf.template` changes, and reinstall `requirements.txt` only when Python dependencies change.
+You do **not** need to pull `qwen2.5:7b` again, recreate `.venv`, reinstall `requirements.txt`, or rebuild Docker images on daily runs. Rebuild (`docker compose up --build -d`) only when `backend/`, `frontend/`, `Dockerfile`, or `compose.yaml` changes.
 
 1. **Start Docker Desktop** (or ensure Docker Engine is running).
-2. **Ensure Ollama is running** and `qwen2.5:7b` is installed (`ollama list`).
-3. **Start FastAPI** (Terminal 1, from repository root):
+2. **Ensure Ollama is running on the host** and `qwen2.5:7b` is installed (`ollama list`).
+3. **Start both frontend and backend** from the repository root:
    ```powershell
-   .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
-   ```
-4. **Start the frontend** (Terminal 2, from `frontend/`):
-   ```powershell
-   cd frontend
    docker compose up -d
+   ```
+4. **Check status or logs (optional):**
+   ```powershell
+   docker compose ps
+   docker compose logs -f
    ```
 5. Open **[http://localhost:3000](http://localhost:3000)**.
 
-**To stop both services:** Run `docker compose down` in `frontend/` and press `Ctrl+C` in the FastAPI terminal.
+**To stop both services:** Run `docker compose down` from the repository root (persistent data in the `backend_data` Docker volume is preserved).
 
 ---
 
@@ -476,10 +472,13 @@ You do **not** need to pull `qwen2.5:7b` again, recreate `.venv`, reinstall `req
 
 ```text
 legal-gyaan-ai/
+├── .dockerignore                # Excludes .venv, .env, local data, and frontend from backend Docker context
 ├── .env.example                 # Root backend environment template
 ├── .gitignore                   # Ignores .venv, .env files, local data, node_modules
+├── compose.yaml                 # Unified Docker Compose for backend + frontend + persistent volume
 ├── README.md                    # Project documentation
 ├── backend/
+│   ├── Dockerfile               # Python 3.12-slim backend image with Tesseract OCR & Uvicorn
 │   ├── requirements.txt         # Python package requirements
 │   ├── app/
 │   │   ├── main.py              # FastAPI app factory, lifespan, CORS, error handling
