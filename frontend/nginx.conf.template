@@ -22,7 +22,7 @@ server {
 
     location ~ /\. { return 404; }
 
-    location ~ ^/api/(?:health(?:/ready)?|documents(?:/[^/]+(?:/file)?)?|chat|conversations/[^/]+)$ {
+    location ~ ^/api/(?:health(?:/ready)?|documents(?:/[^/]+(?:/(?:file|content))?)?|chat|conversations/[^/]+)$ {
         rewrite ^/api(/.*)$ $1 break;
         proxy_pass ${NGINX_BACKEND_URL};
         proxy_http_version 1.1;

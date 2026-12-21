@@ -3,6 +3,7 @@ import { useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { documentApi } from '../api/documentApi'
 import { ErrorNotice, PageHeading, SuccessNotice } from '../components/common/ui'
+import { ContentPreview } from '../components/documents/ContentPreview'
 import { useWorkspace } from '../context/workspace'
 import type { IngestResult } from '../types/api'
 import { chatPath, countChars, formatSize, maxPasteChars, maxUploadMb, nameOf, safeHttpUrl, uploadExtensions, validateFile } from '../utils/documents'
@@ -144,6 +145,14 @@ export function UploadDocument() {
           <Link className="button button-primary" to={chatPath(result.document_id)}><MessageSquareText size={17} aria-hidden="true" />Open chat</Link>
           <Link className="button button-secondary" to={`/documents/${encodeURIComponent(result.document_id)}`}>View document</Link>
         </div>
+        {result.source_type === 'text' && (
+          <ContentPreview
+            key={result.document_id}
+            documentId={result.document_id}
+            openLabel="Preview Content"
+            closeLabel="Hide Preview"
+          />
+        )}
       </div>}
     </div>
   )

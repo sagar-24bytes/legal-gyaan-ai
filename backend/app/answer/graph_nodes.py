@@ -15,7 +15,9 @@ answer generation, verification, retry, and abstention StateGraph:
 - Terminal Handlers: finalize_handler, abstain_handler, clarification_handler, error_handler
 """
 
+import difflib
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -155,7 +157,59 @@ def _diagnose_quote_across_chunks(
             diagnostics.append(
                 f"- Passage not found in any retrieved chunk: {frag}"
             )
+            closest = _find_closest_sentence(frag, cited_aliases, chunk_map)
+            if closest is not None:
+                c_alias, c_sentence = closest
+                diagnostics.append(
+                    f"- Word mismatch detected against {c_alias}; closest exact sentence in {c_alias} (copy verbatim from <retrieved_evidence> instead of paraphrasing): {c_sentence}"
+                )
     return diagnostics
+
+
+def _find_closest_sentence(
+    fragment: str,
+    cited_aliases: list[str],
+    chunk_map: dict[str, RetrievedChunk],
+    min_ratio: float = 0.65,
+) -> tuple[str, str] | None:
+    """
+    Locate the closest single sentence or line in the cited chunk(s) when a
+    quotation fails exact matching due to a minor word substitution/conflation.
+    Purely diagnostic: never modifies claims or bypasses deterministic verification.
+    """
+    norm_frag = normalize_text_for_matching(fragment)
+    if not norm_frag:
+        return None
+
+    target_aliases = [a for a in cited_aliases if a in chunk_map] or list(chunk_map.keys())
+    best_ratio = min_ratio
+    best_match: tuple[str, str] | None = None
+
+    for alias in target_aliases:
+        chunk_text = getattr(chunk_map[alias], "text", "") or ""
+        if not chunk_text:
+            continue
+        candidates: list[str] = []
+        for line in chunk_text.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+            candidates.append(clean_line)
+            for sent in re.split(r"(?<=[.!?])\s+", clean_line):
+                clean_sent = sent.strip()
+                if clean_sent and clean_sent != clean_line:
+                    candidates.append(clean_sent)
+
+        for cand in candidates:
+            norm_cand = normalize_text_for_matching(cand)
+            if len(norm_cand) < _MIN_FRAGMENT_CHARS:
+                continue
+            ratio = difflib.SequenceMatcher(None, norm_frag, norm_cand).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match = (alias, cand)
+
+    return best_match
 
 
 def construct_retry_feedback(

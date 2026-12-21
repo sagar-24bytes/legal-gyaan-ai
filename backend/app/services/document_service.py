@@ -689,6 +689,45 @@ def get_document(document_id: str, db: Session) -> dict[str, Any]:
     return serialize_document(doc)
 
 
+def get_document_content(document_id: str, db: Session) -> dict[str, Any]:
+    """
+    Reconstruct read-only preview text for a pasted-text document from its
+    canonical ChromaDB chunks ordered by chunk_index and deduplicated for overlap.
+    Never exposes internal file paths, database details, or vector metadata internals.
+    """
+    doc = db.query(Document).filter(Document.document_id == document_id).first()
+    if doc is None or doc.status == "deleting":
+        raise AppError("DOCUMENT_NOT_FOUND", "The selected document does not exist.")
+    if doc.source_type != "text":
+        raise AppError(
+            "DOCUMENT_NOT_FOUND",
+            "Text content preview is only available for pasted-text documents.",
+        )
+    if doc.status != "ready" or not doc.content_hash:
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document content is not available.")
+
+    try:
+        from app.rag import get_chunks_for_hash, reconstruct_content_from_chunks
+
+        chunks = get_chunks_for_hash(doc.content_hash)
+    except Exception as exc:
+        logger.exception("Failed to load preview chunks for document '%s'.", document_id)
+        raise AppError("INTERNAL_ERROR", "Could not retrieve the document content preview.") from exc
+
+    if not chunks:
+        raise AppError("DOCUMENT_NOT_FOUND", "The requested document content is not available.")
+
+    content = reconstruct_content_from_chunks(chunks)
+    return {
+        "document_id": doc.document_id,
+        "source_type": doc.source_type,
+        "source_name": doc.source_name,
+        "title": doc.title,
+        "content": content,
+        "num_chunks": len(chunks),
+    }
+
+
 _MEDIA_TYPE_BY_EXTENSION: dict[str, str] = {
     ".pdf": "application/pdf",
     ".txt": "text/plain; charset=utf-8",

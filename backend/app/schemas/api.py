@@ -54,6 +54,16 @@ class DocumentMetadataResponse(BaseModel):
     created_at: str
 
 
+class DocumentContentResponse(BaseModel):
+    """Read-only reconstructed text preview for a pasted-text document."""
+    document_id: str
+    source_type: str
+    source_name: str
+    title: str | None = None
+    content: str
+    num_chunks: int
+
+
 class DocumentListResponse(BaseModel):
     """Paginated response for GET /documents."""
     items: list[DocumentMetadataResponse]

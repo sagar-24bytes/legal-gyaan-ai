@@ -3,6 +3,7 @@ import { useCallback, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { documentApi } from '../api/documentApi'
 import { ErrorNotice, Loading, PageHeading } from '../components/common/ui'
+import { ContentPreview } from '../components/documents/ContentPreview'
 import { DeleteDialog } from '../components/documents/DeleteDialog'
 import { DocumentIcon } from '../components/documents/DocumentIcon'
 import { DownloadButton } from '../components/documents/DownloadButton'
@@ -48,6 +49,13 @@ function Details({ id }: { id: string }) {
           <DownloadButton document={data} onError={setFileError} />
           <button className="button button-secondary button-danger-quiet" onClick={() => setDeleting(true)}><Trash2 size={17} aria-hidden="true" />Delete</button>
         </div>
+        {data.source_type === 'text' && data.status === 'ready' && (
+          <ContentPreview
+            documentId={id}
+            openLabel="View Text"
+            closeLabel="Hide Text"
+          />
+        )}
         {deleting && <DeleteDialog document={data} close={() => setDeleting(false)} onDeleted={() => navigate('/documents', { replace: true, state: { deleted: nameOf(data) } })} />}
       </section>}
     </div>

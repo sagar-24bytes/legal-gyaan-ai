@@ -14,6 +14,15 @@ export interface DocumentMetadata {
   created_at: string
 }
 
+export interface DocumentContentResponse {
+  document_id: string
+  source_type: string
+  source_name: string
+  title: string | null
+  content: string
+  num_chunks: number
+}
+
 export interface DocumentList {
   items: DocumentMetadata[]
   total: number

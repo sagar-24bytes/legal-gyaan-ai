@@ -1,4 +1,4 @@
-import type { DeleteResult, DocumentList, DocumentMetadata, IngestResult } from '../types/api'
+import type { DeleteResult, DocumentContentResponse, DocumentList, DocumentMetadata, IngestResult } from '../types/api'
 import { ApiError, apiJson, apiRequest, postJson } from './apiClient'
 
 const documentPath = (id: string) => `/documents/${encodeURIComponent(id)}`
@@ -18,6 +18,9 @@ export const documentApi = {
   },
   get(id: string, signal?: AbortSignal) {
     return apiJson<DocumentMetadata>(documentPath(id), { signal })
+  },
+  getContent(id: string, signal?: AbortSignal) {
+    return apiJson<DocumentContentResponse>(`${documentPath(id)}/content`, { signal })
   },
   upload(file: File) {
     const body = new FormData()

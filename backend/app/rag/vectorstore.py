@@ -328,3 +328,112 @@ def delete_hash_index(
 
     store.delete(ids=chunk_ids)
     return len(chunk_ids)
+
+
+def get_chunks_for_hash(
+    content_hash: str,
+    persist_directory: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Returns all canonical chunks stored for `content_hash`, ordered by
+    (chunk_index, start_index). Exposes only chunk content and intrinsic metadata.
+    """
+    if not content_hash or not isinstance(content_hash, str):
+        return []
+
+    store = get_vector_store(persist_directory)
+    res = store.get(where={"content_hash": content_hash}, include=["documents", "metadatas"])
+    ids = res.get("ids") or []
+    docs = res.get("documents") or []
+    metas = res.get("metadatas") or []
+
+    chunks: list[dict[str, Any]] = []
+    for idx, cid in enumerate(ids):
+        text = docs[idx] if idx < len(docs) and docs[idx] is not None else ""
+        meta = metas[idx] if idx < len(metas) and isinstance(metas[idx], dict) else {}
+        raw_chunk_index = meta.get("chunk_index")
+        raw_start_index = meta.get("start_index")
+        try:
+            chunk_index = int(raw_chunk_index) if raw_chunk_index is not None and raw_chunk_index != "" else idx
+        except (TypeError, ValueError):
+            chunk_index = idx
+        try:
+            start_index = int(raw_start_index) if raw_start_index is not None and raw_start_index != "" else None
+        except (TypeError, ValueError):
+            start_index = None
+
+        chunks.append(
+            {
+                "chunk_id": str(meta.get("chunk_id") or cid),
+                "chunk_index": chunk_index,
+                "start_index": start_index,
+                "section_heading": meta.get("section_heading") or None,
+                "text": str(text),
+            }
+        )
+
+    chunks.sort(
+        key=lambda c: (
+            c["chunk_index"],
+            c["start_index"] if c["start_index"] is not None else 0,
+        )
+    )
+    return chunks
+
+
+def _merge_overlapping_text(existing: str, next_text: str) -> str:
+    """Fallback overlap stitcher using exact suffix/prefix matching."""
+    max_overlap = min(len(existing), len(next_text))
+    for k in range(max_overlap, 0, -1):
+        if existing.endswith(next_text[:k]):
+            return existing + next_text[k:]
+    return existing + "\n\n" + next_text
+
+
+def reconstruct_content_from_chunks(chunks: list[dict[str, Any]]) -> str:
+    """
+    Reconstructs readable document text from ordered canonical chunks while
+    removing overlapping spans using `start_index` offsets (with suffix/prefix
+    fallback when `start_index` is absent). Preserves original line and paragraph breaks.
+    """
+    if not chunks:
+        return ""
+
+    ordered = sorted(
+        chunks,
+        key=lambda c: (
+            int(c.get("chunk_index", 0)),
+            int(c["start_index"]) if c.get("start_index") is not None else 0,
+        ),
+    )
+
+    result = ""
+    cursor_end: int | None = None
+
+    for item in ordered:
+        text = str(item.get("text") or "")
+        if not text:
+            continue
+        raw_start = item.get("start_index")
+        start_idx = int(raw_start) if raw_start is not None and not isinstance(raw_start, bool) else None
+
+        if not result:
+            result = text
+            cursor_end = (start_idx + len(text)) if start_idx is not None else None
+            continue
+
+        if start_idx is not None and cursor_end is not None:
+            if start_idx <= cursor_end:
+                overlap_len = cursor_end - start_idx
+                if overlap_len < len(text):
+                    result += text[overlap_len:]
+                    cursor_end = start_idx + len(text)
+                # else: chunk is fully covered by previous text
+            else:
+                result += "\n\n" + text
+                cursor_end = start_idx + len(text)
+        else:
+            result = _merge_overlapping_text(result, text)
+            cursor_end = None
+
+    return result

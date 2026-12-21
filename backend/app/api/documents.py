@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.schemas.api import (
+    DocumentContentResponse,
     DocumentDeleteResponse,
     DocumentListResponse,
     DocumentMetadataResponse,
@@ -26,6 +27,7 @@ from app.services.db import get_db
 from app.services.document_service import (
     delete_document,
     get_document,
+    get_document_content,
     get_document_file,
     list_documents,
     process_file_upload,
@@ -100,6 +102,19 @@ def get_document_endpoint(
 ) -> dict:
     """Retrieve metadata for a single document."""
     return get_document(document_id=document_id, db=db)
+
+
+@router.get(
+    "/{document_id}/content",
+    response_model=DocumentContentResponse,
+    summary="Preview Pasted Text Content",
+)
+def get_document_content_endpoint(
+    document_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return read-only reconstructed text preview for a pasted-text document."""
+    return get_document_content(document_id=document_id, db=db)
 
 
 @router.get("/{document_id}/file", summary="Download Document File")
